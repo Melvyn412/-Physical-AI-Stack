@@ -361,35 +361,52 @@ export function activatePayPalOrder(params: {
   return updated;
 }
 
-export function checkUrlForPayPalCheckout(): { activated: boolean; tier?: PlanTier; orderId?: string } {
-  if (typeof window === 'undefined') return { activated: false };
+export interface PayPalRedirectParams {
+  status: string;
+  tier?: PlanTier;
+  orderId?: string;
+  payerId?: string;
+  billingCycle: 'monthly' | 'annual';
+  license?: string;
+}
+
+export function extractPayPalRedirectParams(): PayPalRedirectParams | null {
+  if (typeof window === 'undefined') return null;
   try {
     const urlParams = new URLSearchParams(window.location.search);
     const paypalStatus = urlParams.get('paypal_status') || urlParams.get('checkout_status');
-    const tier = urlParams.get('tier') as PlanTier | null;
-    const orderId = urlParams.get('order_id') || urlParams.get('token') || undefined;
+    if (!paypalStatus) return null;
+
+    const rawTier = urlParams.get('tier') as PlanTier | null;
+    const tier = rawTier && ['pro', 'team', 'enterprise'].includes(rawTier) ? rawTier : undefined;
+    const orderId = urlParams.get('token') || urlParams.get('order_id') || undefined;
     const payerId = urlParams.get('PayerID') || undefined;
     const license = urlParams.get('license') || undefined;
-    const cycle = (urlParams.get('cycle') as 'monthly' | 'annual') || 'monthly';
+    const rawCycle = urlParams.get('cycle');
+    const billingCycle: 'monthly' | 'annual' = rawCycle === 'annual' ? 'annual' : 'monthly';
 
-    if (paypalStatus === 'success' && tier && ['pro', 'team', 'enterprise'].includes(tier)) {
-      activatePayPalOrder({
-        tier,
-        orderId,
-        payerId,
-        licenseKey: license,
-        billingCycle: cycle,
-      });
+    // Clean up URL query parameters without reloading
+    const cleanUrl = window.location.pathname;
+    window.history.replaceState({}, document.title, cleanUrl);
 
-      // Clean up URL query parameters without reloading
-      const cleanUrl = window.location.pathname;
-      window.history.replaceState({}, document.title, cleanUrl);
-      return { activated: true, tier, orderId };
-    }
+    return {
+      status: paypalStatus,
+      tier,
+      orderId,
+      payerId,
+      billingCycle,
+      license,
+    };
   } catch (e) {
     console.error('Failed to process PayPal checkout URL:', e);
+    return null;
   }
-  return { activated: false };
+}
+
+export function checkUrlForPayPalCheckout(): { activated: boolean; tier?: PlanTier; orderId?: string } {
+  const params = extractPayPalRedirectParams();
+  if (!params) return { activated: false };
+  return { activated: false, tier: params.tier, orderId: params.orderId };
 }
 
 export function resetUsageMetrics(): QuotaUsage {

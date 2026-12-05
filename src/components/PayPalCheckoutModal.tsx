@@ -1,15 +1,13 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { 
   X, 
   Check, 
   Shield, 
-  Zap, 
   Lock, 
   ExternalLink, 
   Loader2, 
   CheckCircle2, 
   AlertCircle, 
-  Key, 
   ArrowRight,
   CreditCard,
   Building2,
@@ -19,6 +17,24 @@ import {
 } from 'lucide-react';
 import { PlanTier } from '../types';
 import { PLAN_DEFINITIONS } from '../utils/quotaManager';
+
+declare global {
+  interface Window {
+    paypal?: {
+      Buttons: (config: {
+        style?: Record<string, unknown>;
+        createOrder: () => Promise<string>;
+        onApprove: (data: { orderID: string; payerID?: string }) => Promise<void>;
+        onCancel?: () => void;
+        onError?: (err: unknown) => void;
+      }) => {
+        isEligible?: () => boolean;
+        render: (container: HTMLElement | string) => Promise<void>;
+        close?: () => Promise<void>;
+      };
+    };
+  }
+}
 
 interface PayPalCheckoutModalProps {
   isOpen: boolean;
@@ -35,6 +51,20 @@ interface PayPalCheckoutModalProps {
   }) => void;
 }
 
+function isTrustedPayPalApprovalUrl(url: unknown): url is string {
+  if (typeof url !== 'string') return false;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:' && (
+      parsed.hostname === 'www.paypal.com' ||
+      parsed.hostname === 'paypal.com' ||
+      parsed.hostname === 'www.sandbox.paypal.com'
+    );
+  } catch {
+    return false;
+  }
+}
+
 export const PayPalCheckoutModal: React.FC<PayPalCheckoutModalProps> = ({
   isOpen,
   onClose,
@@ -49,7 +79,9 @@ export const PayPalCheckoutModal: React.FC<PayPalCheckoutModalProps> = ({
   const [paymentMethod, setPaymentMethod] = useState<'paypal' | 'card' | 'paylater'>('paypal');
   
   const [isLoading, setIsLoading] = useState(false);
-  const [isProcessingPayment, setIsProcessingPayment] = useState(false);
+  const [isSdkLoading, setIsSdkLoading] = useState(false);
+  const [sdkReady, setSdkReady] = useState(false);
+  const [pendingApprovalUrl, setPendingApprovalUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [successData, setSuccessData] = useState<{
     orderId: string;
@@ -63,8 +95,30 @@ export const PayPalCheckoutModal: React.FC<PayPalCheckoutModalProps> = ({
   const [paypalConfig, setPaypalConfig] = useState<{
     configured: boolean;
     clientId: string | null;
+    fullClientId: string | null;
     mode: string;
+    isLive?: boolean;
   } | null>(null);
+
+  const paypalButtonsContainerRef = useRef<HTMLDivElement | null>(null);
+  const latestFormRef = useRef({
+    email,
+    name,
+    organization,
+    currency,
+    tier,
+    billingCycle,
+    onSuccessfulPayment
+  });
+  latestFormRef.current = {
+    email,
+    name,
+    organization,
+    currency,
+    tier,
+    billingCycle,
+    onSuccessfulPayment
+  };
 
   const planDef = PLAN_DEFINITIONS[tier] || PLAN_DEFINITIONS.pro;
 
@@ -77,32 +131,227 @@ export const PayPalCheckoutModal: React.FC<PayPalCheckoutModalProps> = ({
 
   const currentPrice = billingCycle === 'annual' ? prices[tier].annual : prices[tier].monthly;
   const monthlyEquivalent = billingCycle === 'annual' ? Math.round(prices[tier].annual / 12) : prices[tier].monthly;
+  const isLiveMode = paypalConfig?.mode === 'live';
+  const isLiveUnconfigured = paypalConfig?.mode === 'live_unconfigured';
 
   useEffect(() => {
     if (!isOpen) {
       setSuccessData(null);
       setError(null);
       setIsLoading(false);
-      setIsProcessingPayment(false);
+      setIsSdkLoading(false);
+      setSdkReady(false);
+      setPendingApprovalUrl(null);
       return;
     }
 
-    // Fetch PayPal config from backend
     fetch('/api/paypal/config')
       .then(res => res.json())
       .then(data => setPaypalConfig(data))
-      .catch(() => setPaypalConfig({ configured: false, clientId: null, mode: 'sandbox' }));
+      .catch(() => setPaypalConfig({ configured: false, clientId: null, fullClientId: null, mode: 'sandbox' }));
   }, [isOpen]);
+
+  // Dynamically load & render official PayPal Smart Buttons when running in Live mode
+  useEffect(() => {
+    if (!isOpen || successData || !isLiveMode || !paypalConfig?.fullClientId) {
+      return;
+    }
+
+    let cancelled = false;
+    let buttonsInstance: { close?: () => Promise<void> } | null = null;
+    const container = paypalButtonsContainerRef.current;
+
+    const renderButtons = async () => {
+      if (cancelled || !window.paypal || !paypalButtonsContainerRef.current) return;
+
+      paypalButtonsContainerRef.current.innerHTML = '';
+      try {
+        const instance = window.paypal.Buttons({
+          style: {
+            layout: 'vertical',
+            color: 'gold',
+            shape: 'rect',
+            label: 'paypal',
+            height: 44
+          },
+          createOrder: async () => {
+            setError(null);
+            setPendingApprovalUrl(null);
+            const f = latestFormRef.current;
+            const res = await fetch('/api/paypal/create-order', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                tier: f.tier,
+                billingCycle: f.billingCycle,
+                currency: f.currency,
+                email: f.email,
+                payerName: f.name,
+                organization: f.organization
+              })
+            });
+            const data = await res.json();
+            if (!res.ok || !data.orderId) {
+              const msg = data.details ? `${data.error} (${data.details})` : (data.error || 'Failed to initialize live PayPal order');
+              setError(msg);
+              throw new Error(msg);
+            }
+            return data.orderId;
+          },
+          onApprove: async (data) => {
+            setIsLoading(true);
+            setError(null);
+            const f = latestFormRef.current;
+            try {
+              const captureRes = await fetch('/api/paypal/capture-order', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  orderId: data.orderID,
+                  tier: f.tier,
+                  email: f.email,
+                  billingCycle: f.billingCycle
+                })
+              });
+              const captureData = await captureRes.json();
+              if (!captureRes.ok || !captureData.success) {
+                const msg = captureData.details
+                  ? `${captureData.error} (${captureData.details})`
+                  : (captureData.error || 'Failed to capture live PayPal payment');
+                throw new Error(msg);
+              }
+
+              const activePrice = f.billingCycle === 'annual' ? prices[f.tier].annual : prices[f.tier].monthly;
+              const completed = {
+                orderId: captureData.orderId || data.orderID,
+                payerId: captureData.payerId || data.payerID || 'PAYER_LIVE',
+                licenseKey: captureData.licenseKey,
+                tier: (captureData.tier || f.tier) as PlanTier,
+                amount: activePrice,
+                email: captureData.payerEmail || f.email
+              };
+
+              setSuccessData(completed);
+              f.onSuccessfulPayment({
+                tier: completed.tier,
+                orderId: completed.orderId,
+                payerId: completed.payerId,
+                licenseKey: completed.licenseKey,
+                email: completed.email,
+                billingCycle: f.billingCycle
+              });
+            } catch (err: any) {
+              setError(err.message || 'Live payment capture failed.');
+            } finally {
+              setIsLoading(false);
+            }
+          },
+          onCancel: () => {
+            setError('PayPal checkout was cancelled before approval.');
+          },
+          onError: (err: unknown) => {
+            console.warn('PayPal Live SDK error:', err);
+            setError((prev) => prev || 'PayPal window encountered an issue inside this frame. Use the Hosted PayPal Checkout button below.');
+          }
+        });
+
+        buttonsInstance = instance;
+        await instance.render(paypalButtonsContainerRef.current);
+        if (!cancelled) {
+          setSdkReady(true);
+          setIsSdkLoading(false);
+        }
+      } catch (err: any) {
+        if (!cancelled) {
+          setIsSdkLoading(false);
+          setSdkReady(false);
+          setError(err?.message || 'Could not initialize PayPal Live Smart Buttons. Use Hosted Checkout below.');
+        }
+      }
+    };
+
+    const existingScript = document.getElementById('paypal-live-sdk-script') as HTMLScriptElement | null;
+    const expectedSrc = `https://www.paypal.com/sdk/js?client-id=${encodeURIComponent(paypalConfig.fullClientId)}&currency=${encodeURIComponent(currency)}&intent=capture`;
+
+    if (existingScript && existingScript.src === expectedSrc && window.paypal) {
+      setIsSdkLoading(true);
+      renderButtons();
+    } else {
+      if (existingScript) {
+        existingScript.remove();
+        delete window.paypal;
+      }
+      setIsSdkLoading(true);
+      setSdkReady(false);
+      const script = document.createElement('script');
+      script.id = 'paypal-live-sdk-script';
+      script.src = expectedSrc;
+      script.async = true;
+      script.onload = () => {
+        renderButtons();
+      };
+      script.onerror = () => {
+        if (!cancelled) {
+          setIsSdkLoading(false);
+          setSdkReady(false);
+          setError('Could not load PayPal Live SDK (check PAYPAL_CLIENT_ID or use Hosted PayPal Checkout below).');
+        }
+      };
+      document.body.appendChild(script);
+    }
+
+    return () => {
+      cancelled = true;
+      if (buttonsInstance?.close) {
+        buttonsInstance.close().catch(() => {});
+      }
+      if (container) {
+        container.innerHTML = '';
+      }
+    };
+  }, [isOpen, isLiveMode, paypalConfig?.fullClientId, currency, successData]);
 
   if (!isOpen) return null;
 
-  const handleExecutePayPalPayment = async (selectedMethod: 'paypal' | 'card' | 'paylater') => {
+  // Hosted redirect fallback for Live mode inside iframes / popup-restricted browsers
+  const handleCreateLiveHostedOrder = async () => {
     setIsLoading(true);
-    setIsProcessingPayment(true);
+    setError(null);
+    setPendingApprovalUrl(null);
+    try {
+      const res = await fetch('/api/paypal/create-order', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          tier,
+          billingCycle,
+          currency,
+          email,
+          payerName: name,
+          organization
+        })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.orderId) {
+        throw new Error(data.details ? `${data.error} (${data.details})` : (data.error || 'Failed to create Live PayPal order'));
+      }
+      if (!isTrustedPayPalApprovalUrl(data.approvalUrl)) {
+        throw new Error('PayPal did not return a valid approval URL.');
+      }
+      setPendingApprovalUrl(data.approvalUrl);
+    } catch (err: any) {
+      setError(err.message || 'Could not initialize Hosted PayPal Checkout.');
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  // Sandbox / Demo One-Click Flow
+  const handleExecuteSandboxPayment = async (selectedMethod: 'paypal' | 'card' | 'paylater') => {
+    setIsLoading(true);
     setError(null);
 
     try {
-      // Step 1: Create PayPal Order via server backend
       const createRes = await fetch('/api/paypal/create-order', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -118,12 +367,11 @@ export const PayPalCheckoutModal: React.FC<PayPalCheckoutModalProps> = ({
 
       const orderData = await createRes.json();
       if (!createRes.ok || !orderData.orderId) {
-        throw new Error(orderData.error || 'Failed to initialize PayPal order');
+        throw new Error(orderData.details ? `${orderData.error} (${orderData.details})` : (orderData.error || 'Failed to initialize PayPal order'));
       }
 
       const orderId = orderData.orderId;
 
-      // Step 2: Capture PayPal Order via server backend
       const captureRes = await fetch('/api/paypal/capture-order', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -137,7 +385,7 @@ export const PayPalCheckoutModal: React.FC<PayPalCheckoutModalProps> = ({
 
       const captureData = await captureRes.json();
       if (!captureRes.ok || !captureData.success) {
-        throw new Error(captureData.error || 'Failed to capture PayPal payment');
+        throw new Error(captureData.details ? `${captureData.error} (${captureData.details})` : (captureData.error || 'Failed to capture PayPal payment'));
       }
 
       const completed = {
@@ -151,7 +399,6 @@ export const PayPalCheckoutModal: React.FC<PayPalCheckoutModalProps> = ({
 
       setSuccessData(completed);
 
-      // Trigger workspace upgrade callback
       onSuccessfulPayment({
         tier,
         orderId: completed.orderId,
@@ -165,7 +412,6 @@ export const PayPalCheckoutModal: React.FC<PayPalCheckoutModalProps> = ({
       setError(err.message || 'An unexpected error occurred during PayPal checkout.');
     } finally {
       setIsLoading(false);
-      setIsProcessingPayment(false);
     }
   };
 
@@ -184,7 +430,7 @@ export const PayPalCheckoutModal: React.FC<PayPalCheckoutModalProps> = ({
 
         {/* Modal Header */}
         <div className="space-y-2">
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             <div className="w-8 h-8 rounded-xl bg-[#003087]/20 border border-[#0079C1]/50 flex items-center justify-center font-bold text-base text-[#0079C1] shadow-inner">
               <span className="text-[#0079C1] font-black italic">P</span>
               <span className="text-[#00457C] font-black italic -ml-1 text-sm">P</span>
@@ -194,8 +440,20 @@ export const PayPalCheckoutModal: React.FC<PayPalCheckoutModalProps> = ({
               <span>PayPal Verified Checkout</span>
             </div>
             {paypalConfig?.mode && (
-              <span className="text-[10px] uppercase font-bold px-2 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700">
-                {paypalConfig.mode === 'live' ? '⚡ PayPal Live' : '🛠️ Sandbox Mode'}
+              <span
+                className={`text-[10px] uppercase font-bold px-2 py-0.5 rounded border ${
+                  isLiveMode
+                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+                    : isLiveUnconfigured
+                    ? 'bg-rose-500/15 text-rose-300 border-rose-500/40'
+                    : 'bg-slate-800 text-slate-400 border-slate-700'
+                }`}
+              >
+                {isLiveMode
+                  ? '⚡ PayPal Live'
+                  : isLiveUnconfigured
+                  ? '⚠ Live Keys Missing'
+                  : '🛠️ Sandbox Mode'}
               </span>
             )}
           </div>
@@ -329,7 +587,7 @@ export const PayPalCheckoutModal: React.FC<PayPalCheckoutModalProps> = ({
               </div>
             </div>
 
-            {/* Right Column: Customer Details & PayPal Smart Buttons */}
+            {/* Right Column: Customer Details & PayPal Checkout */}
             <div className="lg:col-span-7 space-y-4">
               
               {/* Account Details Form */}
@@ -385,88 +643,149 @@ export const PayPalCheckoutModal: React.FC<PayPalCheckoutModalProps> = ({
 
               {/* Error Display */}
               {error && (
-                <div className="p-3 bg-rose-500/10 border border-rose-500/30 rounded-xl flex items-center gap-2 text-xs text-rose-300">
-                  <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                <div className="p-3 bg-rose-500/10 border border-rose-500/30 rounded-xl flex items-start gap-2 text-xs text-rose-300 font-sans">
+                  <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
                   <span>{error}</span>
                 </div>
               )}
 
-              {/* PayPal Payment Option Buttons */}
-              <div className="pt-2 space-y-2.5">
-                <span className="text-[10px] text-slate-400 uppercase font-bold block">
-                  Select PayPal Payment Option
-                </span>
+              {isLiveUnconfigured && (
+                <div className="p-3.5 bg-amber-500/10 border border-amber-500/30 rounded-xl text-xs text-amber-200 font-sans space-y-1">
+                  <div className="font-bold text-amber-300">PayPal Live Credentials Required</div>
+                  <p>
+                    Set <code className="px-1 bg-slate-900 rounded">PAYPAL_CLIENT_ID</code> and <code className="px-1 bg-slate-900 rounded">PAYPAL_CLIENT_SECRET</code> to your Live app credentials in Secrets to process real payments.
+                  </p>
+                </div>
+              )}
 
-                {/* 1. Official PayPal Button (Golden Brand) */}
-                <button
-                  id="btn-paypal-standard"
-                  disabled={isLoading}
-                  onClick={() => {
-                    setPaymentMethod('paypal');
-                    handleExecutePayPalPayment('paypal');
-                  }}
-                  className="w-full py-3.5 px-4 bg-[#FFC439] hover:bg-[#F2BA36] active:bg-[#E2AF32] text-[#003087] font-bold rounded-xl shadow-md transition-all flex items-center justify-center gap-2 text-sm disabled:opacity-50 cursor-pointer"
-                >
-                  {isLoading && paymentMethod === 'paypal' ? (
-                    <Loader2 className="w-5 h-5 animate-spin text-[#003087]" />
-                  ) : (
-                    <>
-                      <span className="font-extrabold italic tracking-tight text-base">
-                        <span className="text-[#003087]">Pay</span>
-                        <span className="text-[#0079C1]">Pal</span>
-                      </span>
-                      <span className="text-xs font-semibold text-slate-800 font-sans ml-1">
-                        Pay £{currentPrice} {currency}
-                      </span>
-                    </>
-                  )}
-                </button>
+              {isLiveMode ? (
+                /* Live Mode: Official PayPal Smart Buttons + Iframe-Safe Hosted Approval Fallback */
+                <div className="pt-2 space-y-3">
+                  <span className="text-[10px] text-slate-400 uppercase font-bold block">
+                    Complete Live Payment via PayPal (£{currentPrice} {currency})
+                  </span>
 
-                {/* 2. PayPal Pay in 4 / Pay Later (Navy Brand) */}
-                <button
-                  id="btn-paypal-paylater"
-                  disabled={isLoading}
-                  onClick={() => {
-                    setPaymentMethod('paylater');
-                    handleExecutePayPalPayment('paylater');
-                  }}
-                  className="w-full py-3 px-4 bg-[#003087] hover:bg-[#00256B] text-white font-bold rounded-xl shadow-md transition-all flex items-center justify-center gap-2 text-xs disabled:opacity-50 cursor-pointer"
-                >
-                  {isLoading && paymentMethod === 'paylater' ? (
-                    <Loader2 className="w-4 h-4 animate-spin text-white" />
-                  ) : (
-                    <>
-                      <span className="font-extrabold italic text-sm">
-                        <span className="text-white">Pay</span>
-                        <span className="text-[#0079C1]">Pal</span>
-                      </span>
-                      <span className="px-2 py-0.5 rounded bg-[#0079C1]/40 text-[10px] font-bold">
-                        Pay Later (4 × £{(currentPrice / 4).toFixed(2)})
-                      </span>
-                    </>
-                  )}
-                </button>
+                  <div className="p-3 rounded-2xl bg-white/95 border border-slate-700 min-h-[110px] flex flex-col justify-center">
+                    {isSdkLoading && !sdkReady && (
+                      <div className="flex items-center justify-center gap-2 py-4 text-slate-600 text-xs font-sans">
+                        <Loader2 className="w-4 h-4 animate-spin text-[#003087]" />
+                        <span>Loading PayPal Live Checkout...</span>
+                      </div>
+                    )}
+                    <div ref={paypalButtonsContainerRef} id="paypal-live-buttons-container" />
+                  </div>
 
-                {/* 3. Debit or Credit Card via PayPal Guest Checkout */}
-                <button
-                  id="btn-paypal-card"
-                  disabled={isLoading}
-                  onClick={() => {
-                    setPaymentMethod('card');
-                    handleExecutePayPalPayment('card');
-                  }}
-                  className="w-full py-3 px-4 bg-slate-800 hover:bg-slate-700 text-slate-200 hover:text-white font-bold rounded-xl border border-slate-700 shadow transition-all flex items-center justify-center gap-2 text-xs disabled:opacity-50 cursor-pointer"
-                >
-                  {isLoading && paymentMethod === 'card' ? (
-                    <Loader2 className="w-4 h-4 animate-spin text-slate-200" />
-                  ) : (
-                    <>
-                      <CreditCard className="w-4 h-4 text-cyan-400" />
-                      <span>Debit or Credit Card (Processed by PayPal)</span>
-                    </>
-                  )}
-                </button>
-              </div>
+                  {/* Iframe / Popup-blocker fallback via direct PayPal hosted checkout link */}
+                  <div className="pt-1 space-y-2">
+                    {pendingApprovalUrl ? (
+                      <a
+                        id="btn-paypal-hosted-redirect"
+                        href={pendingApprovalUrl}
+                        target="_top"
+                        rel="noopener noreferrer"
+                        className="w-full py-3 px-4 bg-[#FFC439] hover:bg-[#F2BA36] text-[#003087] font-bold rounded-xl shadow-md transition-all flex items-center justify-center gap-2 text-xs"
+                      >
+                        <span>Continue to PayPal.com to Approve Payment</span>
+                        <ExternalLink className="w-4 h-4" />
+                      </a>
+                    ) : (
+                      <button
+                        type="button"
+                        id="btn-paypal-hosted-fallback"
+                        disabled={isLoading}
+                        onClick={handleCreateLiveHostedOrder}
+                        className="w-full py-2.5 px-4 bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold rounded-xl border border-slate-700 transition-all flex items-center justify-center gap-2 text-xs disabled:opacity-50 cursor-pointer"
+                      >
+                        {isLoading ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <>
+                            <ExternalLink className="w-3.5 h-3.5 text-cyan-400" />
+                            <span>Popup Blocked? Open Full-Page PayPal Checkout</span>
+                          </>
+                        )}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ) : !isLiveUnconfigured ? (
+                /* Sandbox Mode: One-Click Test Buttons */
+                <div className="pt-2 space-y-2.5">
+                  <span className="text-[10px] text-slate-400 uppercase font-bold block">
+                    Select PayPal Payment Option
+                  </span>
+
+                  {/* 1. Official PayPal Button (Golden Brand) */}
+                  <button
+                    id="btn-paypal-standard"
+                    disabled={isLoading}
+                    onClick={() => {
+                      setPaymentMethod('paypal');
+                      handleExecuteSandboxPayment('paypal');
+                    }}
+                    className="w-full py-3.5 px-4 bg-[#FFC439] hover:bg-[#F2BA36] active:bg-[#E2AF32] text-[#003087] font-bold rounded-xl shadow-md transition-all flex items-center justify-center gap-2 text-sm disabled:opacity-50 cursor-pointer"
+                  >
+                    {isLoading && paymentMethod === 'paypal' ? (
+                      <Loader2 className="w-5 h-5 animate-spin text-[#003087]" />
+                    ) : (
+                      <>
+                        <span className="font-extrabold italic tracking-tight text-base">
+                          <span className="text-[#003087]">Pay</span>
+                          <span className="text-[#0079C1]">Pal</span>
+                        </span>
+                        <span className="text-xs font-semibold text-slate-800 font-sans ml-1">
+                          Pay £{currentPrice} {currency}
+                        </span>
+                      </>
+                    )}
+                  </button>
+
+                  {/* 2. PayPal Pay in 4 / Pay Later (Navy Brand) */}
+                  <button
+                    id="btn-paypal-paylater"
+                    disabled={isLoading}
+                    onClick={() => {
+                      setPaymentMethod('paylater');
+                      handleExecuteSandboxPayment('paylater');
+                    }}
+                    className="w-full py-3 px-4 bg-[#003087] hover:bg-[#00256B] text-white font-bold rounded-xl shadow-md transition-all flex items-center justify-center gap-2 text-xs disabled:opacity-50 cursor-pointer"
+                  >
+                    {isLoading && paymentMethod === 'paylater' ? (
+                      <Loader2 className="w-4 h-4 animate-spin text-white" />
+                    ) : (
+                      <>
+                        <span className="font-extrabold italic text-sm">
+                          <span className="text-white">Pay</span>
+                          <span className="text-[#0079C1]">Pal</span>
+                        </span>
+                        <span className="px-2 py-0.5 rounded bg-[#0079C1]/40 text-[10px] font-bold">
+                          Pay Later (4 × £{(currentPrice / 4).toFixed(2)})
+                        </span>
+                      </>
+                    )}
+                  </button>
+
+                  {/* 3. Debit or Credit Card via PayPal Guest Checkout */}
+                  <button
+                    id="btn-paypal-card"
+                    disabled={isLoading}
+                    onClick={() => {
+                      setPaymentMethod('card');
+                      handleExecuteSandboxPayment('card');
+                    }}
+                    className="w-full py-3 px-4 bg-slate-800 hover:bg-slate-700 text-slate-200 hover:text-white font-bold rounded-xl border border-slate-700 shadow transition-all flex items-center justify-center gap-2 text-xs disabled:opacity-50 cursor-pointer"
+                  >
+                    {isLoading && paymentMethod === 'card' ? (
+                      <Loader2 className="w-4 h-4 animate-spin text-slate-200" />
+                    ) : (
+                      <>
+                        <CreditCard className="w-4 h-4 text-cyan-400" />
+                        <span>Debit or Credit Card (Processed by PayPal)</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              ) : null}
 
               {/* PayPal Trust and Guarantee note */}
               <div className="text-[10px] text-slate-500 text-center font-sans pt-1">

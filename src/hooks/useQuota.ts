@@ -10,7 +10,7 @@ import {
   resetUsageMetrics, 
   simulateExhaustedQuota,
   activatePayPalOrder,
-  checkUrlForPayPalCheckout,
+  extractPayPalRedirectParams,
   startProTrial,
   QuotaCheckResult 
 } from '../utils/quotaManager';
@@ -19,10 +19,35 @@ export function useQuota() {
   const [quota, setQuota] = useState<QuotaUsage>(getStoredQuota());
 
   useEffect(() => {
-    // Check if user just returned from a PayPal checkout redirect
-    const ppCheck = checkUrlForPayPalCheckout();
-    if (ppCheck.activated) {
-      setQuota(getStoredQuota());
+    // Check if user just returned from a PayPal checkout redirect and verify/capture on server
+    const ppRedirect = extractPayPalRedirectParams();
+    if (ppRedirect?.status === 'success' && ppRedirect.orderId) {
+      fetch('/api/paypal/capture-order', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          orderId: ppRedirect.orderId,
+          tier: ppRedirect.tier || 'pro',
+          billingCycle: ppRedirect.billingCycle || 'monthly'
+        })
+      })
+        .then(async (res) => {
+          const data = await res.json();
+          if (res.ok && data.success && data.status === 'COMPLETED') {
+            const updated = activatePayPalOrder({
+              tier: data.tier || ppRedirect.tier || 'pro',
+              orderId: data.orderId || ppRedirect.orderId,
+              payerId: data.payerId || ppRedirect.payerId,
+              licenseKey: data.licenseKey,
+              email: data.payerEmail,
+              billingCycle: ppRedirect.billingCycle || 'monthly',
+            });
+            setQuota(updated);
+          } else {
+            console.warn('[PayPal Redirect Capture] Verification failed:', data?.error || res.status);
+          }
+        })
+        .catch(err => console.warn('[PayPal Redirect Capture] Request failed:', err));
     }
 
     // Sync with backend subscription database

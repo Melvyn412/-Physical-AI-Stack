@@ -540,8 +540,8 @@ Digital Signature: SHA256-VERIFIED-AIGENESIS-NOTIFIED-BODY-2026
         </div>
       </section>
 
-      {/* 5. Framed Under the Hood: The 1 kHz Multi-Physics Engine (Hidden via FEATURE_FLAGS until ready) */}
-      {FEATURE_FLAGS.SHOW_MULTI_PHYSICS_TOOLS && (
+      {/* 5. Under the Hood: Curated Safety Evidence Labs OR Full Multi-Physics Engine */}
+      {FEATURE_FLAGS.SHOW_MULTI_PHYSICS_TOOLS ? (
       <section className="bg-slate-950 border border-slate-800 rounded-3xl p-6 sm:p-8 space-y-4 font-mono">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-800 pb-4">
           <div>
@@ -579,7 +579,63 @@ Digital Signature: SHA256-VERIFIED-AIGENESIS-NOTIFIED-BODY-2026
           </div>
         </div>
       </section>
-      )}
+      ) : FEATURE_FLAGS.SHOW_EVIDENCE_LABS ? (
+      <section className="bg-slate-950 border border-slate-800 rounded-3xl p-6 sm:p-8 space-y-4 font-mono">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-800 pb-4">
+          <div>
+            <div className="text-[10px] text-cyan-400 uppercase font-bold">Dossier Evidence Generators (Under The Hood):</div>
+            <h3 className="text-base font-bold text-white">4 Physics Verification Labs Backing Every Safety Case</h3>
+            <p className="text-xs text-slate-400 font-sans mt-0.5">
+              Inspect the underlying fault-injection, sim-to-real calibration, and kinematic bounds behind your generated dossiers.
+            </p>
+          </div>
+          <button
+            onClick={() => onNavigate('compliance')}
+            className="px-4 py-2 bg-slate-900 hover:bg-slate-800 border border-slate-800 text-cyan-300 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer self-start sm:self-auto"
+          >
+            <span>Open Safety Audit Studio</span>
+            <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs font-sans">
+          {[
+            {
+              tab: 'fault-injection' as ActiveTab,
+              title: 'Automated Fault Injection',
+              desc: 'Inject actuator, sensor & thermal faults to substantiate ISO 14971 FMEA mitigations.'
+            },
+            {
+              tab: 'twin-trust' as ActiveTab,
+              title: 'Twin Trust Calibration',
+              desc: 'Verify < 0.5% sim-to-real trajectory delta for notified-body evidence acceptance.'
+            },
+            {
+              tab: 'kinematics' as ActiveTab,
+              title: 'URDF Kinematics & Limits',
+              desc: 'Inspect joint torque envelopes, link inertia tensors & collision geometries.'
+            },
+            {
+              tab: 'ik' as ActiveTab,
+              title: 'Singularity & Envelope Audit',
+              desc: 'Check Det(J) Jacobian conditioning and Cartesian reachability bounds.'
+            }
+          ].map((lab) => (
+            <button
+              key={lab.tab}
+              onClick={() => onNavigate(lab.tab)}
+              className="p-3.5 bg-slate-900/60 hover:bg-slate-900 rounded-xl border border-slate-800 hover:border-cyan-500/40 text-left transition cursor-pointer group"
+            >
+              <span className="font-bold text-white group-hover:text-cyan-300 block font-mono flex items-center justify-between">
+                <span>{lab.title}</span>
+                <ArrowRight className="w-3 h-3 text-slate-500 group-hover:text-cyan-400" />
+              </span>
+              <span className="text-[11px] text-slate-400 mt-1 block">{lab.desc}</span>
+            </button>
+          ))}
+        </div>
+      </section>
+      ) : null}
 
       {/* 6. Frequently Asked Questions */}
       <section className="space-y-4 max-w-3xl mx-auto">

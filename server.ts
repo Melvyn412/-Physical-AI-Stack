@@ -348,19 +348,25 @@ Provide a detailed response following this exact structure:
 // PAYPAL PAYMENT GATEWAY & WEBHOOK INTEGRATION
 // ==========================================
 
+// Helper to check normalized PayPal mode
+function isPayPalLiveMode(): boolean {
+  return (process.env.PAYPAL_MODE || 'sandbox').trim().toLowerCase() === 'live';
+}
+
 // Helper to get PayPal Base API URL
 function getPayPalBaseUrl(): string {
-  const mode = process.env.PAYPAL_MODE || 'sandbox';
-  return mode === 'live' 
-    ? 'https://api-m.paypal.com' 
+  return isPayPalLiveMode()
+    ? 'https://api-m.paypal.com'
     : 'https://api-m.sandbox.paypal.com';
 }
 
-// Helper to get PayPal OAuth2 Access Token
-async function getPayPalAccessToken(): Promise<string | null> {
-  const clientId = process.env.PAYPAL_CLIENT_ID;
-  const clientSecret = process.env.PAYPAL_CLIENT_SECRET;
-  if (!clientId || !clientSecret) return null;
+// Detailed helper to get PayPal OAuth2 Access Token
+async function getPayPalAccessTokenDetailed(): Promise<{ token: string | null; error?: string }> {
+  const clientId = process.env.PAYPAL_CLIENT_ID?.trim();
+  const clientSecret = process.env.PAYPAL_CLIENT_SECRET?.trim();
+  if (!clientId || !clientSecret) {
+    return { token: null, error: 'Missing PAYPAL_CLIENT_ID or PAYPAL_CLIENT_SECRET in environment Secrets.' };
+  }
 
   try {
     const auth = Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
@@ -375,16 +381,40 @@ async function getPayPalAccessToken(): Promise<string | null> {
 
     if (response.ok) {
       const data = await response.json();
-      return data.access_token || null;
+      if (data.access_token) {
+        return { token: data.access_token };
+      }
+      return { token: null, error: 'PayPal OAuth response did not include access_token.' };
     } else {
       const errorText = await response.text();
       console.warn('[PayPal Token Error]:', errorText);
+      let friendly = `PayPal OAuth rejected credentials (HTTP ${response.status})`;
+      try {
+        const parsed = JSON.parse(errorText);
+        if (parsed.error_description) friendly = parsed.error_description;
+        else if (parsed.error) friendly = parsed.error;
+      } catch (_) {}
+      return { token: null, error: friendly };
     }
   } catch (err: any) {
     console.warn('[PayPal Auth Exception]:', err.message);
+    return { token: null, error: err.message || 'Network error authenticating with PayPal API' };
   }
-  return null;
 }
+
+// Helper to get PayPal OAuth2 Access Token
+async function getPayPalAccessToken(): Promise<string | null> {
+  const res = await getPayPalAccessTokenDetailed();
+  return res.token;
+}
+
+const PAYPAL_TIER_PRICES: Record<'pro' | 'team' | 'enterprise', { monthly: number; annual: number; name: string }> = {
+  pro: { monthly: 499, annual: 399 * 12, name: 'Dossier Pro (Single Robot Program)' },
+  team: { monthly: 1499, annual: 1199 * 12, name: 'QA Team Studio (Multi-Line Compliance)' },
+  enterprise: { monthly: 4999, annual: 3999 * 12, name: 'Sovereign Enterprise (Air-Gapped SCIF)' },
+};
+
+const ALLOWED_PAYPAL_CURRENCIES = new Set(['GBP', 'USD', 'EUR', 'CAD', 'JPY', 'AUD']);
 
 /**
  * Verify PayPal Webhook cryptographic signature via PayPal REST API
@@ -402,7 +432,7 @@ async function verifyPayPalWebhookSignature(
 
   // If running in development/sandbox without webhook ID or headers, allow testing
   if (!webhookId || !transmissionSig || !transmissionId) {
-    const isDevelopment = !process.env.PAYPAL_WEBHOOK_ID || process.env.PAYPAL_MODE !== 'live';
+    const isDevelopment = !isPayPalLiveMode();
     if (isDevelopment) {
       console.log('[PayPal Webhook] Notice: Webhook signature verification bypassed (Sandbox/Test mode without PAYPAL_WEBHOOK_ID header).');
       return { 
@@ -471,16 +501,18 @@ async function verifyPayPalWebhookSignature(
 
 // 1. Get PayPal configuration status
 app.get("/api/paypal/config", (req, res) => {
-  const clientId = process.env.PAYPAL_CLIENT_ID;
-  const mode = process.env.PAYPAL_MODE || 'sandbox';
-  const hasSecret = !!process.env.PAYPAL_CLIENT_SECRET;
-  const hasWebhook = !!process.env.PAYPAL_WEBHOOK_ID;
+  const clientId = process.env.PAYPAL_CLIENT_ID?.trim();
+  const isLive = isPayPalLiveMode();
+  const hasSecret = !!process.env.PAYPAL_CLIENT_SECRET?.trim();
+  const hasWebhook = !!process.env.PAYPAL_WEBHOOK_ID?.trim();
+  const configured = !!(clientId && hasSecret);
 
   res.json({
-    configured: !!(clientId && hasSecret),
+    configured,
     clientId: clientId ? `${clientId.substring(0, 8)}...` : null,
     fullClientId: clientId || null,
-    mode: clientId && hasSecret ? mode : 'sandbox_simulation',
+    mode: configured ? (isLive ? 'live' : 'sandbox') : (isLive ? 'live_unconfigured' : 'sandbox_simulation'),
+    isLive,
     webhookConfigured: hasWebhook,
     currency: 'GBP',
     supportedTiers: ['pro', 'team', 'enterprise'],
@@ -490,119 +522,143 @@ app.get("/api/paypal/config", (req, res) => {
 // 2. Create PayPal Order
 app.post("/api/paypal/create-order", async (req, res) => {
   try {
-    const { 
-      tier = 'pro', 
-      billingCycle = 'monthly', 
-      currency = 'GBP', 
-      email = 'user@example.com',
-      payerName = 'Robotics Engineer',
-      organization = 'Autonomous Systems Lab'
-    } = req.body;
+    const rawTier = String(req.body?.tier || 'pro').toLowerCase();
+    if (!['pro', 'team', 'enterprise'].includes(rawTier)) {
+      return res.status(400).json({ error: 'Invalid subscription tier requested.' });
+    }
+    const tier = rawTier as 'pro' | 'team' | 'enterprise';
 
-    const prices: Record<string, { monthly: number; annual: number; name: string }> = {
-      pro: { monthly: 499, annual: 399 * 12, name: 'Dossier Pro (Single Robot Program)' },
-      team: { monthly: 1499, annual: 1199 * 12, name: 'QA Team Studio (Multi-Line Compliance)' },
-      enterprise: { monthly: 4999, annual: 3999 * 12, name: 'Sovereign Enterprise (Air-Gapped SCIF)' },
-    };
+    const billingCycle: 'monthly' | 'annual' = req.body?.billingCycle === 'annual' ? 'annual' : 'monthly';
+    const rawCurrency = String(req.body?.currency || 'GBP').toUpperCase();
+    const currency = ALLOWED_PAYPAL_CURRENCIES.has(rawCurrency) ? rawCurrency : 'GBP';
+    const email = String(req.body?.email || 'user@example.com').trim();
+    const payerName = String(req.body?.payerName || 'Robotics Engineer').trim();
+    const organization = String(req.body?.organization || 'Autonomous Systems Lab').trim();
 
-    const planInfo = prices[tier] || prices.pro;
+    const planInfo = PAYPAL_TIER_PRICES[tier];
     const amountValue = billingCycle === 'annual' ? planInfo.annual : planInfo.monthly;
     const appUrl = process.env.APP_URL || `${req.protocol}://${req.get("host")}`;
+    const isLive = isPayPalLiveMode();
 
-    // Try Live PayPal REST API if credentials exist
-    const accessToken = await getPayPalAccessToken();
+    const { token: accessToken, error: tokenError } = await getPayPalAccessTokenDetailed();
+
+    if (isLive && !accessToken) {
+      return res.status(502).json({
+        error: 'PayPal Live authentication failed. Verify PAYPAL_CLIENT_ID and PAYPAL_CLIENT_SECRET in Secrets are Live credentials (not Sandbox).',
+        details: tokenError,
+        mode: 'live',
+      });
+    }
+
     if (accessToken) {
-      try {
-        const orderPayload = {
-          intent: 'CAPTURE',
-          purchase_units: [
-            {
-              reference_id: `aigenesis_${tier}_${Date.now()}`,
-              description: `AIGENESIS.SAFETY ${planInfo.name} (${billingCycle})`,
-              custom_id: JSON.stringify({ tier, billingCycle, email, organization }),
-              amount: {
-                currency_code: currency,
-                value: amountValue.toFixed(2),
-                breakdown: {
-                  item_total: {
-                    currency_code: currency,
-                    value: amountValue.toFixed(2)
-                  }
+      const orderPayload = {
+        intent: 'CAPTURE',
+        purchase_units: [
+          {
+            reference_id: `aigenesis_${tier}_${Date.now()}`,
+            description: `AIGENESIS.SAFETY ${planInfo.name} (${billingCycle})`,
+            custom_id: JSON.stringify({ tier, billingCycle, email, organization }),
+            amount: {
+              currency_code: currency,
+              value: amountValue.toFixed(2),
+              breakdown: {
+                item_total: {
+                  currency_code: currency,
+                  value: amountValue.toFixed(2)
                 }
-              },
-              items: [
-                {
-                  name: `AIGENESIS.SAFETY ${planInfo.name}`,
-                  description: `Automated Robotics Regulatory & Safety Dossier Engine • ${billingCycle === 'annual' ? '12 Months' : '1 Month'} License`,
-                  unit_amount: {
-                    currency_code: currency,
-                    value: amountValue.toFixed(2)
-                  },
-                  quantity: '1',
-                  category: 'DIGITAL_GOODS'
-                }
-              ]
-            }
-          ],
-          application_context: {
-            brand_name: 'AIGENESIS.SAFETY',
-            landing_page: 'NO_PREFERENCE',
-            user_action: 'PAY_NOW',
-            return_url: `${appUrl}?paypal_status=success&tier=${tier}&cycle=${billingCycle}`,
-            cancel_url: `${appUrl}?paypal_status=cancelled`
+              }
+            },
+            items: [
+              {
+                name: `AIGENESIS.SAFETY ${planInfo.name}`,
+                description: `Automated Robotics Regulatory & Safety Dossier Engine • ${billingCycle === 'annual' ? '12 Months' : '1 Month'} License`,
+                unit_amount: {
+                  currency_code: currency,
+                  value: amountValue.toFixed(2)
+                },
+                quantity: '1',
+                category: 'DIGITAL_GOODS'
+              }
+            ]
           }
-        };
+        ],
+        application_context: {
+          brand_name: 'AIGENESIS.SAFETY',
+          landing_page: 'NO_PREFERENCE',
+          user_action: 'PAY_NOW',
+          return_url: `${appUrl}?paypal_status=success&tier=${tier}&cycle=${billingCycle}`,
+          cancel_url: `${appUrl}?paypal_status=cancelled`
+        }
+      };
 
-        const response = await fetch(`${getPayPalBaseUrl()}/v2/checkout/orders`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Authorization': `Bearer ${accessToken}`,
-            'Prefer': 'return=representation'
-          },
-          body: JSON.stringify(orderPayload)
+      const response = await fetch(`${getPayPalBaseUrl()}/v2/checkout/orders`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${accessToken}`,
+          'Prefer': 'return=representation'
+        },
+        body: JSON.stringify(orderPayload)
+      });
+
+      if (response.ok) {
+        const orderData = await response.json();
+        const approveLink = orderData.links?.find((l: any) => l.rel === 'approve' || l.rel === 'payer-action')?.href;
+
+        // Save pending order into database (license & API key withheld until capture completes)
+        SubscriptionDatabase.upsert({
+          orderId: orderData.id,
+          payerEmail: email,
+          payerName,
+          tier,
+          billingCycle,
+          status: 'CREATED',
+          amount: amountValue,
+          currency,
+          licenseKey: '',
+          apiKey: '',
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString()
         });
 
-        if (response.ok) {
-          const orderData = await response.json();
-          const approveLink = orderData.links?.find((l: any) => l.rel === 'approve')?.href;
-
-          // Save pending order into database
-          SubscriptionDatabase.upsert({
-            orderId: orderData.id,
-            payerEmail: email,
-            payerName,
-            tier: tier as any,
-            billingCycle: billingCycle as any,
-            status: 'CREATED',
-            amount: amountValue,
-            currency,
-            licenseKey: `PAYPAL-AIGEN-${tier.toUpperCase()}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`,
-            apiKey: `pp_live_${Math.random().toString(36).substring(2, 10)}`,
-            createdAt: new Date().toISOString(),
-            updatedAt: new Date().toISOString()
-          });
-
-          return res.json({
-            orderId: orderData.id,
-            status: orderData.status,
+        return res.json({
+          orderId: orderData.id,
+          status: orderData.status,
+          mode: isLive ? 'live' : 'sandbox',
+          approvalUrl: approveLink,
+          tier,
+          billingCycle,
+          amount: amountValue,
+          currency,
+          planName: planInfo.name
+        });
+      } else {
+        const errText = await response.text();
+        console.warn(`[PayPal Create Order ${isLive ? 'Live' : 'Sandbox'} Error]:`, errText);
+        if (isLive) {
+          let details = `PayPal API returned HTTP ${response.status}`;
+          try {
+            const parsed = JSON.parse(errText);
+            details = parsed.details?.[0]?.description || parsed.message || details;
+          } catch (_) {}
+          return res.status(response.status >= 400 && response.status < 500 ? 400 : 502).json({
+            error: 'PayPal Live order creation failed.',
+            details,
             mode: 'live',
-            approvalUrl: approveLink,
-            tier,
-            billingCycle,
-            amount: amountValue,
-            planName: planInfo.name
           });
-        } else {
-          const errText = await response.text();
-          console.warn('[PayPal Create Order Live Warning]:', errText);
         }
-      } catch (liveErr: any) {
-        console.warn('[PayPal Create Order Live Exception]:', liveErr.message);
       }
     }
 
-    // High-Fidelity Sandbox / Simulation Order Creation
+    // Strict guard: never fall back to simulated orders in Live mode
+    if (isLive) {
+      return res.status(502).json({
+        error: 'PayPal Live checkout is unavailable. Check Live REST credentials and try again.',
+        mode: 'live',
+      });
+    }
+
+    // High-Fidelity Sandbox / Simulation Order Creation (Sandbox mode only)
     const simulatedOrderId = `PAYPAL-ORD-${tier.toUpperCase()}-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
     const simulatedLicenseKey = `PAYPAL-AIGEN-${tier.toUpperCase()}-${Math.random().toString(36).substring(2, 6).toUpperCase()}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
     const simulatedApiKey = `pp_sbx_${Math.random().toString(36).substring(2, 10)}`;
@@ -611,8 +667,8 @@ app.post("/api/paypal/create-order", async (req, res) => {
       orderId: simulatedOrderId,
       payerEmail: email,
       payerName,
-      tier: tier as any,
-      billingCycle: billingCycle as any,
+      tier,
+      billingCycle,
       status: 'APPROVED',
       amount: amountValue,
       currency,
@@ -625,7 +681,7 @@ app.post("/api/paypal/create-order", async (req, res) => {
     return res.json({
       orderId: simulatedOrderId,
       status: 'CREATED',
-      mode: process.env.PAYPAL_CLIENT_ID ? 'live_fallback' : 'sandbox',
+      mode: 'sandbox',
       licenseKey: simulatedLicenseKey,
       apiKey: simulatedApiKey,
       tier,
@@ -633,7 +689,7 @@ app.post("/api/paypal/create-order", async (req, res) => {
       amount: amountValue,
       currency,
       planName: planInfo.name,
-      approvalUrl: `${appUrl}?paypal_status=success&order_id=${simulatedOrderId}&tier=${tier}&cycle=${billingCycle}&license=${simulatedLicenseKey}`
+      approvalUrl: `${appUrl}?paypal_status=success&order_id=${simulatedOrderId}&tier=${tier}&cycle=${billingCycle}`
     });
   } catch (error: any) {
     console.error('Error creating PayPal order:', error);
@@ -647,17 +703,167 @@ app.post("/api/paypal/create-order", async (req, res) => {
 // 3. Capture PayPal Order
 app.post("/api/paypal/capture-order", async (req, res) => {
   try {
-    const { orderId, tier = 'pro', email = 'user@example.com', billingCycle = 'monthly' } = req.body;
-    if (!orderId) {
-      return res.status(400).json({ error: 'Order ID is required' });
+    const rawOrderId = String(req.body?.orderId || '').trim();
+    if (!rawOrderId || !/^[A-Za-z0-9_-]{4,64}$/.test(rawOrderId)) {
+      return res.status(400).json({ error: 'Valid PayPal Order ID is required' });
+    }
+    const orderId = rawOrderId;
+
+    const rawTier = String(req.body?.tier || 'pro').toLowerCase();
+    const fallbackTier: 'pro' | 'team' | 'enterprise' = ['pro', 'team', 'enterprise'].includes(rawTier)
+      ? (rawTier as 'pro' | 'team' | 'enterprise')
+      : 'pro';
+    const fallbackCycle: 'monthly' | 'annual' = req.body?.billingCycle === 'annual' ? 'annual' : 'monthly';
+    const fallbackEmail = String(req.body?.email || 'user@example.com').trim();
+    const isLive = isPayPalLiveMode();
+
+    const existingSub = SubscriptionDatabase.findByOrderId(orderId);
+
+    if (isLive) {
+      if (orderId.startsWith('PAYPAL-ORD-') || orderId.startsWith('PAYPAL-TEST-')) {
+        return res.status(400).json({
+          error: 'Simulated sandbox order IDs cannot be captured in PayPal Live mode.',
+          mode: 'live',
+        });
+      }
+
+      // Idempotent return if this live order was already captured & verified
+      if (existingSub && (existingSub.status === 'COMPLETED' || existingSub.status === 'ACTIVE') && existingSub.licenseKey) {
+        return res.json({
+          success: true,
+          status: 'COMPLETED',
+          orderId,
+          payerId: existingSub.payerId || 'PAYER_LIVE',
+          payerEmail: existingSub.payerEmail,
+          licenseKey: existingSub.licenseKey,
+          tier: existingSub.tier,
+          subscription: existingSub,
+          mode: 'live',
+          alreadyCaptured: true,
+        });
+      }
+
+      const { token: accessToken, error: tokenError } = await getPayPalAccessTokenDetailed();
+      if (!accessToken) {
+        return res.status(502).json({
+          error: 'PayPal Live authentication failed during capture.',
+          details: tokenError,
+          mode: 'live',
+        });
+      }
+
+      let captureData: any = null;
+      const response = await fetch(`${getPayPalBaseUrl()}/v2/checkout/orders/${encodeURIComponent(orderId)}/capture`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${accessToken}`,
+          'Prefer': 'return=representation'
+        }
+      });
+
+      if (response.ok) {
+        captureData = await response.json();
+      } else {
+        const errText = await response.text();
+        let issue: string | undefined;
+        let description: string | undefined;
+        let message = `PayPal capture failed (HTTP ${response.status})`;
+        try {
+          const parsed = JSON.parse(errText);
+          issue = parsed.details?.[0]?.issue;
+          description = parsed.details?.[0]?.description;
+          if (parsed.message) message = parsed.message;
+        } catch (_) {}
+
+        if (issue === 'ORDER_ALREADY_CAPTURED') {
+          const verifyRes = await fetch(`${getPayPalBaseUrl()}/v2/checkout/orders/${encodeURIComponent(orderId)}`, {
+            headers: { 'Authorization': `Bearer ${accessToken}` }
+          });
+          if (verifyRes.ok) {
+            captureData = await verifyRes.json();
+          }
+        }
+
+        if (!captureData) {
+          const statusCode = response.status === 422 ? 402 : (response.status >= 400 && response.status < 500 ? 400 : 502);
+          return res.status(statusCode).json({
+            error: issue === 'ORDER_NOT_APPROVED'
+              ? 'Payment has not been approved in PayPal yet. Please approve the payment in PayPal first.'
+              : message,
+            issue,
+            details: description || message,
+            mode: 'live',
+          });
+        }
+      }
+
+      if (captureData.status !== 'COMPLETED') {
+        return res.status(402).json({
+          error: `PayPal order status is ${captureData.status || 'UNKNOWN'} (payment not completed).`,
+          status: captureData.status,
+          mode: 'live',
+        });
+      }
+
+      let customMeta: any = {};
+      try {
+        const rawCustom = captureData.purchase_units?.[0]?.custom_id;
+        if (rawCustom) customMeta = JSON.parse(rawCustom);
+      } catch (_) {}
+
+      const resolvedTier: 'pro' | 'team' | 'enterprise' =
+        (existingSub?.tier && ['pro', 'team', 'enterprise'].includes(existingSub.tier) ? existingSub.tier as 'pro' | 'team' | 'enterprise' : null)
+        || (['pro', 'team', 'enterprise'].includes(customMeta.tier) ? customMeta.tier : fallbackTier);
+      const resolvedCycle: 'monthly' | 'annual' =
+        existingSub?.billingCycle || (customMeta.billingCycle === 'annual' ? 'annual' : fallbackCycle);
+
+      const expectedPrice = resolvedCycle === 'annual'
+        ? PAYPAL_TIER_PRICES[resolvedTier].annual
+        : PAYPAL_TIER_PRICES[resolvedTier].monthly;
+
+      const payerEmail = captureData.payer?.email_address || existingSub?.payerEmail || customMeta.email || fallbackEmail;
+      const payerId = captureData.payer?.payer_id || 'PAYER_LIVE';
+      const captureAmountObj = captureData.purchase_units?.[0]?.payments?.captures?.[0]?.amount
+        || captureData.purchase_units?.[0]?.amount;
+      const amount = parseFloat(captureAmountObj?.value || String(expectedPrice));
+      const currency = captureAmountObj?.currency_code || existingSub?.currency || 'GBP';
+      const licenseKey = `PAYPAL-AIGEN-${resolvedTier.toUpperCase()}-${Math.random().toString(36).substring(2, 6).toUpperCase()}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
+
+      const updatedSub = SubscriptionDatabase.upsert({
+        orderId,
+        payerId,
+        payerEmail,
+        payerName: existingSub?.payerName,
+        tier: resolvedTier,
+        billingCycle: resolvedCycle,
+        status: 'COMPLETED',
+        amount,
+        currency,
+        licenseKey,
+        apiKey: `pp_live_${Math.random().toString(36).substring(2, 10)}`,
+        createdAt: existingSub?.createdAt || new Date().toISOString(),
+        updatedAt: new Date().toISOString()
+      });
+
+      return res.json({
+        success: true,
+        status: 'COMPLETED',
+        orderId,
+        payerId,
+        payerEmail,
+        licenseKey,
+        tier: resolvedTier,
+        subscription: updatedSub,
+        mode: 'live'
+      });
     }
 
+    // Sandbox Mode: Try real Sandbox REST API if token available and not a simulated ID
     const accessToken = await getPayPalAccessToken();
-
-    // If live PayPal token is available and order looks like a live PayPal order ID
     if (accessToken && !orderId.startsWith('PAYPAL-ORD-')) {
       try {
-        const response = await fetch(`${getPayPalBaseUrl()}/v2/checkout/orders/${orderId}/capture`, {
+        const response = await fetch(`${getPayPalBaseUrl()}/v2/checkout/orders/${encodeURIComponent(orderId)}/capture`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -668,24 +874,30 @@ app.post("/api/paypal/capture-order", async (req, res) => {
 
         if (response.ok) {
           const captureData = await response.json();
-          const payerEmail = captureData.payer?.email_address || email;
-          const payerId = captureData.payer?.payer_id || 'PAYER_LIVE';
-          const licenseKey = `PAYPAL-AIGEN-${tier.toUpperCase()}-${Math.random().toString(36).substring(2, 6).toUpperCase()}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
-          const amount = parseFloat(captureData.purchase_units?.[0]?.payments?.captures?.[0]?.amount?.value || '79');
-          const currency = captureData.purchase_units?.[0]?.payments?.captures?.[0]?.amount?.currency_code || 'USD';
+          const resolvedTier = existingSub?.tier && ['pro', 'team', 'enterprise'].includes(existingSub.tier)
+            ? (existingSub.tier as 'pro' | 'team' | 'enterprise')
+            : fallbackTier;
+          const resolvedCycle = existingSub?.billingCycle || fallbackCycle;
+          const expectedPrice = resolvedCycle === 'annual'
+            ? PAYPAL_TIER_PRICES[resolvedTier].annual
+            : PAYPAL_TIER_PRICES[resolvedTier].monthly;
+          const payerEmail = captureData.payer?.email_address || fallbackEmail;
+          const payerId = captureData.payer?.payer_id || 'PAYER_SANDBOX';
+          const licenseKey = `PAYPAL-AIGEN-${resolvedTier.toUpperCase()}-${Math.random().toString(36).substring(2, 6).toUpperCase()}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
+          const amount = parseFloat(captureData.purchase_units?.[0]?.payments?.captures?.[0]?.amount?.value || String(expectedPrice));
+          const currency = captureData.purchase_units?.[0]?.payments?.captures?.[0]?.amount?.currency_code || 'GBP';
 
-          // Persist to Subscription Database
           const updatedSub = SubscriptionDatabase.upsert({
             orderId,
             payerId,
             payerEmail,
-            tier: tier as any,
-            billingCycle: billingCycle as any,
+            tier: resolvedTier,
+            billingCycle: resolvedCycle,
             status: 'COMPLETED',
             amount,
             currency,
             licenseKey,
-            apiKey: `pp_live_${Math.random().toString(36).substring(2, 10)}`,
+            apiKey: `pp_sbx_${Math.random().toString(36).substring(2, 10)}`,
             createdAt: new Date().toISOString(),
             updatedAt: new Date().toISOString()
           });
@@ -697,33 +909,28 @@ app.post("/api/paypal/capture-order", async (req, res) => {
             payerId,
             payerEmail,
             licenseKey,
-            tier,
+            tier: resolvedTier,
             subscription: updatedSub,
-            mode: 'live'
+            mode: 'sandbox'
           });
         }
       } catch (captureErr: any) {
-        console.warn('[PayPal Capture Live Exception]:', captureErr.message);
+        console.warn('[PayPal Capture Sandbox Exception]:', captureErr.message);
       }
     }
 
     // Sandbox / Simulation Order Capture
-    const licenseKey = `PAYPAL-AIGEN-${tier.toUpperCase()}-${Math.random().toString(36).substring(2, 6).toUpperCase()}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
+    const matchedTier = PAYPAL_TIER_PRICES[fallbackTier];
+    const amount = fallbackCycle === 'annual' ? matchedTier.annual : matchedTier.monthly;
+    const licenseKey = `PAYPAL-AIGEN-${fallbackTier.toUpperCase()}-${Math.random().toString(36).substring(2, 6).toUpperCase()}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
     const payerId = `PAYER-${Math.random().toString(36).substring(2, 8).toUpperCase()}`;
-    const tierPrices: Record<string, { monthly: number; annual: number }> = {
-      pro: { monthly: 499, annual: 399 * 12 },
-      team: { monthly: 1499, annual: 1199 * 12 },
-      enterprise: { monthly: 4999, annual: 3999 * 12 },
-    };
-    const matchedTier = tierPrices[tier] || tierPrices.pro;
-    const amount = billingCycle === 'annual' ? matchedTier.annual : matchedTier.monthly;
 
     const savedSub = SubscriptionDatabase.upsert({
       orderId,
       payerId,
-      payerEmail: email,
-      tier: tier as any,
-      billingCycle: billingCycle as any,
+      payerEmail: fallbackEmail,
+      tier: fallbackTier,
+      billingCycle: fallbackCycle,
       status: 'COMPLETED',
       amount,
       currency: 'GBP',
@@ -738,9 +945,9 @@ app.post("/api/paypal/capture-order", async (req, res) => {
       status: 'COMPLETED',
       orderId,
       payerId,
-      payerEmail: email,
+      payerEmail: fallbackEmail,
       licenseKey,
-      tier,
+      tier: fallbackTier,
       subscription: savedSub,
       mode: 'sandbox'
     });
@@ -792,7 +999,7 @@ app.post("/api/paypal/webhook", express.json(), async (req, res) => {
     }
 
     // Step 2: Extract & Parse Resource Metadata
-    const orderId = resource.id || resource.supplementary_data?.related_ids?.order_id || `pp_${Date.now()}`;
+    const orderId = resource.supplementary_data?.related_ids?.order_id || resource.id || `pp_${Date.now()}`;
     const customIdStr = resource.custom_id || resource.purchase_units?.[0]?.custom_id;
     let targetTier: 'developer' | 'pro' | 'team' | 'enterprise' = 'pro';
     let targetEmail = resource.payer?.email_address || resource.subscriber?.email_address || 'customer@paypal.com';
@@ -807,8 +1014,9 @@ app.post("/api/paypal/webhook", express.json(), async (req, res) => {
       } catch (_) {}
     }
 
-    const amount = parseFloat(resource.amount?.value || resource.billing_info?.last_payment?.amount?.value || '79');
-    const currency = resource.amount?.currency_code || resource.billing_info?.last_payment?.amount?.currency_code || 'USD';
+    const defaultTierAmount = targetTier === 'enterprise' ? 4999 : targetTier === 'team' ? 1499 : 499;
+    const amount = parseFloat(resource.amount?.value || resource.billing_info?.last_payment?.amount?.value || String(defaultTierAmount));
+    const currency = resource.amount?.currency_code || resource.billing_info?.last_payment?.amount?.currency_code || 'GBP';
 
     // Step 3: Handle Event Types and Automatically Update Database Subscription State
     let databaseAction = 'processed';
@@ -914,8 +1122,14 @@ app.post("/api/paypal/webhook", express.json(), async (req, res) => {
   }
 });
 
-// 5. Test/Simulate PayPal Webhook Endpoint (For Diagnostics & Testing DB Updates)
+// 5. Test/Simulate PayPal Webhook Endpoint (Sandbox Diagnostic Only)
 app.post("/api/paypal/test-webhook", express.json(), (req, res) => {
+  if (isPayPalLiveMode()) {
+    return res.status(403).json({
+      error: 'Simulated webhook endpoint is disabled in PayPal Live mode.'
+    });
+  }
+
   const { eventType = 'PAYMENT.CAPTURE.COMPLETED', email = 'engineer@robotics-lab.ai', tier = 'pro' } = req.body;
   const orderId = `PAYPAL-TEST-${Date.now().toString(36).toUpperCase()}`;
 
@@ -1233,15 +1447,32 @@ app.get("/sitemap.xml", (req, res) => {
 // HIGH-DELIVERABILITY 1:1 OUTREACH & DOMAIN AUTHENTICATION ENDPOINTS
 // ============================================================================
 
+function resolveConfiguredFromAddress(): string | null {
+  const candidates = [
+    process.env.EMAIL_FROM,
+    process.env.email_from,
+    process.env.SMTP_USER,
+  ]
+    .map((v) => (v || "").trim())
+    .filter(Boolean);
+
+  return candidates.find((v) => v.includes("@")) || candidates[0] || null;
+}
+
 app.get("/api/email/config", (_req, res) => {
-  const hasResend = Boolean(process.env.RESEND_API_KEY);
+  const hasResend = Boolean(process.env.RESEND_API_KEY || process.env.resend_api_key);
   const hasSmtp = Boolean(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS);
   const provider = hasResend ? "resend" : hasSmtp ? "smtp" : "draft-only";
+  const configuredFrom = resolveConfiguredFromAddress();
+  const effectiveFrom =
+    configuredFrom && configuredFrom.includes("@")
+      ? configuredFrom
+      : "info@aigenesis.tech";
 
   res.json({
     configured: hasResend || hasSmtp,
     provider,
-    fromAddress: process.env.EMAIL_FROM || process.env.SMTP_USER || null,
+    fromAddress: hasResend || hasSmtp ? effectiveFrom : null,
   });
 });
 
@@ -1340,17 +1571,20 @@ app.post("/api/email/send", async (req, res) => {
       return res.status(400).json({ error: "Subject and plain-text body are required." });
     }
 
+    const configuredFrom = resolveConfiguredFromAddress();
     const fromAddress =
-      process.env.EMAIL_FROM ||
-      process.env.SMTP_USER ||
-      "safety@aigenesis.tech";
+      configuredFrom && configuredFrom.includes("@")
+        ? configuredFrom
+        : "info@aigenesis.tech";
+
+    const resendApiKey = process.env.RESEND_API_KEY || process.env.resend_api_key;
 
     // Option 1: Resend API (Plain-text 1:1 mode — no promotional HTML wrapper)
-    if (process.env.RESEND_API_KEY) {
+    if (resendApiKey) {
       const resendResp = await fetch("https://api.resend.com/emails", {
         method: "POST",
         headers: {
-          Authorization: `Bearer ${process.env.RESEND_API_KEY}`,
+          Authorization: `Bearer ${resendApiKey}`,
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
@@ -1417,6 +1651,37 @@ app.post("/api/email/send", async (req, res) => {
     });
   } catch (error: any) {
     res.status(500).json({ error: error?.message || "Failed to dispatch email." });
+  }
+});
+
+app.get("/api/email/status/:id", async (req, res) => {
+  try {
+    const emailId = String(req.params.id || "").trim();
+    const resendApiKey = process.env.RESEND_API_KEY || process.env.resend_api_key;
+    if (!resendApiKey) {
+      return res.status(400).json({ error: "RESEND_API_KEY is not configured." });
+    }
+    if (!emailId) {
+      return res.status(400).json({ error: "Email ID is required." });
+    }
+
+    const resp = await fetch(`https://api.resend.com/emails/${encodeURIComponent(emailId)}`, {
+      headers: { Authorization: `Bearer ${resendApiKey}` },
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      return res.status(resp.status).json({ error: data?.message || "Failed to fetch delivery status." });
+    }
+
+    res.json({
+      id: data.id,
+      from: data.from,
+      to: data.to,
+      lastEvent: data.last_event || "unknown",
+      createdAt: data.created_at || null,
+    });
+  } catch (error: any) {
+    res.status(500).json({ error: error?.message || "Failed to fetch email delivery status." });
   }
 });
 

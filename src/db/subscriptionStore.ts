@@ -161,15 +161,18 @@ export const SubscriptionDatabase = {
     let sub = subscriptionsCache.get(orderIdOrEmail) || this.findByEmail(orderIdOrEmail);
     
     if (!sub) {
-      // If doesn't exist yet, construct a placeholder subscription to update
+      const trimmedId = orderIdOrEmail.trim();
+      // If doesn't exist yet, construct a record preserving real PayPal order IDs
       sub = {
-        orderId: orderIdOrEmail.startsWith('PAYPAL-') ? orderIdOrEmail : `PAYPAL-ORD-${Date.now().toString(36).toUpperCase()}`,
-        payerEmail: orderIdOrEmail.includes('@') ? orderIdOrEmail : 'customer@paypal.com',
+        orderId: (!trimmedId.includes('@') && trimmedId.length > 0)
+          ? trimmedId
+          : `PAYPAL-ORD-${Date.now().toString(36).toUpperCase()}`,
+        payerEmail: trimmedId.includes('@') ? trimmedId : 'customer@paypal.com',
         tier: updates?.tier || 'pro',
         billingCycle: updates?.billingCycle || 'monthly',
         status,
-        amount: updates?.amount || 79,
-        currency: updates?.currency || 'USD',
+        amount: updates?.amount ?? 499,
+        currency: updates?.currency || 'GBP',
         licenseKey: updates?.licenseKey || `PAYPAL-AIGEN-PRO-${Math.random().toString(36).substring(2, 6).toUpperCase()}`,
         apiKey: updates?.apiKey || `pp_key_${Math.random().toString(36).substring(2, 8)}`,
         createdAt: new Date().toISOString(),

@@ -154,6 +154,19 @@ export const OutreachMailerPanel: React.FC = () => {
       .replace(/\{\{senderTitle\}\}/g, senderTitle.trim() || 'AIGENESIS.SAFETY');
   }, [body, firstName, company, robotName, senderName, senderTitle, currentTemplate]);
 
+  // Server Mailer Config & Sending State
+  const [mailerConfig, setMailerConfig] = useState<{
+    configured: boolean;
+    provider: 'resend' | 'smtp' | 'draft-only';
+    fromAddress: string | null;
+  } | null>(null);
+  const [sending, setSending] = useState<boolean>(false);
+  const [sendFeedback, setSendFeedback] = useState<{ type: 'success' | 'info' | 'error'; message: string } | null>(null);
+  const [lastMessageId, setLastMessageId] = useState<string | null>(null);
+  const [checkingDelivery, setCheckingDelivery] = useState<boolean>(false);
+  const [deliveryStatus, setDeliveryStatus] = useState<{ lastEvent: string; from: string; to: string[] } | null>(null);
+  const [copiedState, setCopiedState] = useState<boolean>(false);
+
   // Live Deliverability / Promotions Classifier Analysis
   const deliverabilityAudit = useMemo(() => {
     const combinedLower = `${resolvedSubject}\n${resolvedBody}`.toLowerCase();
@@ -164,6 +177,10 @@ export const OutreachMailerPanel: React.FC = () => {
     const exclamations = (resolvedSubject + resolvedBody).match(/!/g)?.length || 0;
     const allCapsWords = words.filter(w => w.length >= 4 && /^[A-Z0-9]+$/.test(w) && !['Z3', 'URDF', 'YAML', 'FMEA', 'DHF', 'SCIF', 'VPC', 'STANAG', 'NASA', 'NATO', 'CE'].includes(w));
     const foundTriggers = SPAM_TRIGGERS.filter(t => combinedLower.includes(t));
+
+    const senderDomain = (mailerConfig?.fromAddress || 'info@aigenesis.tech').split('@')[1]?.replace(/[>\s]/g, '').toLowerCase();
+    const replyDomain = replyTo.trim().includes('@') ? replyTo.trim().split('@')[1]?.toLowerCase() : null;
+    const replyDomainAligned = !replyDomain || !senderDomain || replyDomain === senderDomain;
 
     const checks = [
       {
@@ -182,6 +199,13 @@ export const OutreachMailerPanel: React.FC = () => {
         detail: urls.length === 0 ? '0 links (lowest spam/promotions risk).' : urls.length === 1 ? '1 link (acceptable).' : `${urls.length} links detected — reduce to 0–1.`
       },
       {
+        label: 'Reply-To Domain Alignment',
+        pass: replyDomainAligned,
+        detail: replyDomainAligned
+          ? (replyDomain ? `Matches sending domain (${senderDomain}).` : `Using sending address (${mailerConfig?.fromAddress || 'info@aigenesis.tech'}).`)
+          : `Reply-To (${replyDomain}) differs from sender (${senderDomain}). Free webmail Reply-To headers can increase Spam filtering; forwarding @${senderDomain} to Gmail is safer.`
+      },
+      {
         label: 'Promotional / Spam Keyword Scan',
         pass: foundTriggers.length === 0 && exclamations <= 1 && allCapsWords.length === 0,
         detail:
@@ -198,17 +222,7 @@ export const OutreachMailerPanel: React.FC = () => {
     const passedCount = checks.filter(c => c.pass).length;
     const score = Math.round((passedCount / checks.length) * 100);
     return { score, checks, wordCount, urlCount: urls.length };
-  }, [resolvedSubject, resolvedBody]);
-
-  // Server Mailer Config & Sending State
-  const [mailerConfig, setMailerConfig] = useState<{
-    configured: boolean;
-    provider: 'resend' | 'smtp' | 'draft-only';
-    fromAddress: string | null;
-  } | null>(null);
-  const [sending, setSending] = useState<boolean>(false);
-  const [sendFeedback, setSendFeedback] = useState<{ type: 'success' | 'info' | 'error'; message: string } | null>(null);
-  const [copiedState, setCopiedState] = useState<boolean>(false);
+  }, [resolvedSubject, resolvedBody, replyTo, mailerConfig]);
 
   // Domain DNS Check State
   const [domainToCheck, setDomainToCheck] = useState<string>('aigenesis.tech');
@@ -248,6 +262,7 @@ export const OutreachMailerPanel: React.FC = () => {
   const handleServerSend = async () => {
     setSending(true);
     setSendFeedback(null);
+    setDeliveryStatus(null);
     try {
       const resp = await fetch('/api/email/send', {
         method: 'POST',
@@ -263,9 +278,10 @@ export const OutreachMailerPanel: React.FC = () => {
       if (!resp.ok) {
         setSendFeedback({ type: 'error', message: data.error || 'Email dispatch failed.' });
       } else if (data.sent) {
+        setLastMessageId(data.provider === 'resend' ? data.messageId : null);
         setSendFeedback({
           type: 'success',
-          message: `Dispatched plain-text 1:1 email via ${data.provider.toUpperCase()} (${data.messageId}) to ${data.to}.`
+          message: `Dispatched plain-text 1:1 email via ${data.provider.toUpperCase()} from ${data.from} to ${data.to} (ID: ${data.messageId}). Check Gmail Spam/All Mail if not in Primary.`
         });
       } else {
         setSendFeedback({
@@ -277,6 +293,26 @@ export const OutreachMailerPanel: React.FC = () => {
       setSendFeedback({ type: 'error', message: err?.message || 'Network error while sending.' });
     } finally {
       setSending(false);
+    }
+  };
+
+  const handleCheckDeliveryStatus = async () => {
+    if (!lastMessageId) return;
+    setCheckingDelivery(true);
+    try {
+      const resp = await fetch(`/api/email/status/${encodeURIComponent(lastMessageId)}`);
+      const data = await resp.json();
+      if (resp.ok) {
+        setDeliveryStatus({
+          lastEvent: data.lastEvent,
+          from: data.from,
+          to: Array.isArray(data.to) ? data.to : [String(data.to || '')]
+        });
+      }
+    } catch {
+      // Ignore transient status lookup errors
+    } finally {
+      setCheckingDelivery(false);
     }
   };
 
@@ -461,22 +497,36 @@ export const OutreachMailerPanel: React.FC = () => {
 
           {/* Dispatch & Export Buttons */}
           <div className="flex flex-wrap gap-2.5 pt-1">
+            {mailerConfig?.configured ? (
+              <button
+                onClick={handleServerSend}
+                disabled={sending}
+                className="flex-1 min-w-[200px] py-3 px-4 bg-gradient-to-r from-emerald-500 to-cyan-500 hover:from-emerald-400 hover:to-cyan-400 disabled:from-slate-800 disabled:to-slate-800 disabled:text-slate-400 text-slate-950 font-extrabold text-xs rounded-xl flex items-center justify-center gap-2 transition-all shadow-lg shadow-emerald-500/20 cursor-pointer"
+              >
+                <Send className="w-4 h-4" />
+                {sending ? 'Sending...' : `Send via ${mailerConfig.provider.toUpperCase()} (${mailerConfig.fromAddress || 'info@aigenesis.tech'})`}
+              </button>
+            ) : (
+              <button
+                onClick={handleServerSend}
+                disabled={sending}
+                className="py-3 px-4 bg-indigo-600 hover:bg-indigo-500 disabled:bg-slate-800 text-white font-bold text-xs rounded-xl flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <Send className="w-3.5 h-3.5" />
+                {sending ? 'Sending...' : 'Server Send'}
+              </button>
+            )}
+
             <a
               href={mailtoHref}
-              className="flex-1 min-w-[200px] py-3 px-4 bg-gradient-to-r from-emerald-500 to-cyan-500 hover:from-emerald-400 hover:to-cyan-400 text-slate-950 font-extrabold text-xs rounded-xl flex items-center justify-center gap-2 transition-all shadow-lg shadow-emerald-500/20"
+              target="_top"
+              rel="noopener noreferrer"
+              className="py-3 px-4 bg-slate-950 hover:bg-slate-800 border border-slate-800 text-slate-200 font-bold text-xs rounded-xl flex items-center justify-center gap-1.5 transition-all"
+              title="Open in your computer's default email app"
             >
-              <ExternalLink className="w-4 h-4" />
-              Send from Personal Mail App (Highest Primary Odds)
+              <ExternalLink className="w-3.5 h-3.5 text-emerald-400" />
+              Open Mail App
             </a>
-
-            <button
-              onClick={handleServerSend}
-              disabled={sending}
-              className="py-3 px-4 bg-indigo-600 hover:bg-indigo-500 disabled:bg-slate-800 text-white font-bold text-xs rounded-xl flex items-center justify-center gap-2 cursor-pointer"
-            >
-              <Send className="w-3.5 h-3.5" />
-              {sending ? 'Sending...' : mailerConfig?.configured ? `Send via ${mailerConfig.provider.toUpperCase()}` : 'Server Send'}
-            </button>
 
             <button
               onClick={() => {
@@ -501,7 +551,7 @@ export const OutreachMailerPanel: React.FC = () => {
 
           {sendFeedback && (
             <div
-              className={`p-3.5 rounded-2xl border text-xs font-sans flex items-start gap-2 ${
+              className={`p-3.5 rounded-2xl border text-xs font-sans space-y-2 ${
                 sendFeedback.type === 'success'
                   ? 'bg-emerald-950/60 border-emerald-500/40 text-emerald-300'
                   : sendFeedback.type === 'error'
@@ -509,12 +559,31 @@ export const OutreachMailerPanel: React.FC = () => {
                   : 'bg-amber-950/50 border-amber-500/40 text-amber-200'
               }`}
             >
-              {sendFeedback.type === 'success' ? (
-                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
-              ) : (
-                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <div className="flex items-start gap-2">
+                {sendFeedback.type === 'success' ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                ) : (
+                  <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                )}
+                <span className="flex-1">{sendFeedback.message}</span>
+              </div>
+              {lastMessageId && (
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-emerald-500/20">
+                  <button
+                    onClick={handleCheckDeliveryStatus}
+                    disabled={checkingDelivery}
+                    className="px-3 py-1 bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 rounded-lg text-[11px] font-bold text-emerald-200 cursor-pointer flex items-center gap-1.5"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${checkingDelivery ? 'animate-spin' : ''}`} />
+                    {checkingDelivery ? 'Checking Resend...' : 'Check Resend Delivery Status'}
+                  </button>
+                  {deliveryStatus && (
+                    <span className="text-[11px] font-mono text-white">
+                      Resend Status: <strong className="uppercase text-cyan-300">{deliveryStatus.lastEvent}</strong>
+                    </span>
+                  )}
+                </div>
               )}
-              <span>{sendFeedback.message}</span>
             </div>
           )}
         </div>
