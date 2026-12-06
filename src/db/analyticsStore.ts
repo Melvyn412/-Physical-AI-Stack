@@ -1,6 +1,6 @@
 import fs from 'fs';
 import path from 'path';
-import { IdentifiedCompany, VisitorSessionEvent, AnalyticsSummary } from '../types';
+import type { IdentifiedCompany, VisitorSessionEvent, AnalyticsSummary } from '../types.js';
 
 const DATA_DIR = process.env.VERCEL
   ? path.join('/tmp', 'aigenesis-data')

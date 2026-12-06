@@ -6,8 +6,8 @@ import dns from "dns";
 import dotenv from "dotenv";
 import nodemailer from "nodemailer";
 import { GoogleGenAI, Type } from "@google/genai";
-import { SubscriptionDatabase, StoredSubscription } from "./src/db/subscriptionStore";
-import { AnalyticsDatabase } from "./src/db/analyticsStore";
+import { SubscriptionDatabase, StoredSubscription } from "./src/db/subscriptionStore.js";
+import { AnalyticsDatabase } from "./src/db/analyticsStore.js";
 
 dotenv.config();
 
