@@ -12,6 +12,7 @@ import { AnalyticsDatabase } from "./src/db/analyticsStore.js";
 dotenv.config();
 
 const app = express();
+app.set("trust proxy", 1);
 const PORT = 3000;
 
 app.use(express.json({ limit: "10mb" }));
@@ -395,6 +396,9 @@ async function getPayPalAccessTokenDetailed(): Promise<{ token: string | null; e
         if (parsed.error_description) friendly = parsed.error_description;
         else if (parsed.error) friendly = parsed.error;
       } catch (_) {}
+      if (clientId.length < 60) {
+        friendly += ` — PAYPAL_CLIENT_ID is only ${clientId.length} chars (PayPal Client IDs are ~80 chars; check if copying cut off at a hyphen '-')`;
+      }
       return { token: null, error: friendly };
     }
   } catch (err: any) {
@@ -538,7 +542,8 @@ app.post("/api/paypal/create-order", async (req, res) => {
 
     const planInfo = PAYPAL_TIER_PRICES[tier];
     const amountValue = billingCycle === 'annual' ? planInfo.annual : planInfo.monthly;
-    const appUrl = process.env.APP_URL || `${req.protocol}://${req.get("host")}`;
+    const rawOrigin = process.env.APP_URL || `${req.protocol}://${req.get("host")}`;
+    const appUrl = rawOrigin.replace(/\/+$/, "");
     const isLive = isPayPalLiveMode();
 
     const { token: accessToken, error: tokenError } = await getPayPalAccessTokenDetailed();
