@@ -178,6 +178,7 @@ export const OutreachMailerPanel: React.FC = () => {
     authMode?: 'env' | 'claimed' | 'unclaimed';
     authenticated?: boolean;
     backendUnavailable?: boolean;
+    diagnostic?: string;
   } | null>(null);
   const [sending, setSending] = useState<boolean>(false);
   const [sendFeedback, setSendFeedback] = useState<{ type: 'success' | 'info' | 'error'; message: string } | null>(null);
@@ -256,15 +257,27 @@ export const OutreachMailerPanel: React.FC = () => {
       const r = await fetch('/api/email/config', { headers });
       const parsed = await safeParseJsonResponse(r);
       if (parsed.isNonJson || !parsed.ok) {
-        setMailerConfig({ configured: false, provider: 'draft-only', fromAddress: null, backendUnavailable: true });
+        setMailerConfig({
+          configured: false,
+          provider: 'draft-only',
+          fromAddress: null,
+          backendUnavailable: true,
+          diagnostic: `HTTP ${parsed.status} (${parsed.isNonJson ? 'non-JSON response' : (parsed.data?.error || 'error')})`
+        });
       } else {
         setMailerConfig(parsed.data);
         if (token && !parsed.data?.authenticated) {
           setAdminToken(null);
         }
       }
-    } catch {
-      setMailerConfig({ configured: false, provider: 'draft-only', fromAddress: null, backendUnavailable: true });
+    } catch (err: any) {
+      setMailerConfig({
+        configured: false,
+        provider: 'draft-only',
+        fromAddress: null,
+        backendUnavailable: true,
+        diagnostic: err?.message || 'Network error calling /api/email/config'
+      });
     }
   };
 
@@ -526,8 +539,8 @@ export const OutreachMailerPanel: React.FC = () => {
                   ? `From: ${mailerConfig.fromAddress || 'info@aigenesis.tech'}`
                   : 'Admin passcode required to unlock dispatch')
               : mailerConfig?.backendUnavailable
-              ? 'Email API unavailable on this URL — use Dev URL or Open Mail App / .EML'
-              : 'Add RESEND_API_KEY or SMTP_* in Secrets for server send'}
+              ? `Email API unavailable (${mailerConfig.diagnostic || 'check server deploy'}) — use Dev URL or Open Mail App / .EML`
+              : 'RESEND_API_KEY not found in this server environment — add it in Deployment Env Vars and redeploy'}
           </span>
         </div>
       </div>

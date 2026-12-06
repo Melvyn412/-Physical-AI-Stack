@@ -1313,7 +1313,7 @@ app.get("/api/analytics/export-csv", (req, res) => {
 // ==========================================
 
 // Serve robots.txt for Googlebot, Bingbot & web crawlers
-app.get("/robots.txt", (req, res) => {
+app.get(["/robots.txt", "/api/robots"], (req, res) => {
   const host = req.get("host") || "aigenesis.tech";
   const protocol = req.protocol === "https" || req.headers["x-forwarded-proto"] === "https" ? "https" : "http";
   const baseUrl = `${protocol}://${host}`;
@@ -1342,7 +1342,7 @@ Sitemap: ${baseUrl}/sitemap.xml
 });
 
 // Serve dynamic XML Sitemap for Google Search Console
-app.get("/sitemap.xml", (req, res) => {
+app.get(["/sitemap.xml", "/api/sitemap"], (req, res) => {
   const host = req.get("host") || "aigenesis.tech";
   const protocol = req.protocol === "https" || req.headers["x-forwarded-proto"] === "https" ? "https" : "http";
   const baseUrl = `${protocol}://${host}`;
