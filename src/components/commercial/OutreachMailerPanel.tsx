@@ -1,8 +1,8 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import {
   Mail, Send, ShieldCheck, CheckCircle2, AlertTriangle,
-  Copy, Download, Globe, Sparkles, Lock, ExternalLink,
-  RefreshCw, FileText, AlertOctagon, Check
+  Copy, Download, Globe, Lock, ExternalLink,
+  RefreshCw, Check, KeyRound, Unlock
 } from 'lucide-react';
 
 interface OutreachTemplate {
@@ -164,11 +164,19 @@ export const OutreachMailerPanel: React.FC = () => {
       .replace(/\{\{senderTitle\}\}/g, senderTitle.trim() || 'AIGENESIS.SAFETY');
   }, [body, firstName, company, robotName, senderName, senderTitle, currentTemplate]);
 
-  // Server Mailer Config & Sending State
+  // Server Mailer Config & Admin Passcode State (token kept strictly in React memory)
+  const [adminToken, setAdminToken] = useState<string | null>(null);
+  const [passcodeInput, setPasscodeInput] = useState<string>('');
+  const [passcodeConfirm, setPasscodeConfirm] = useState<string>('');
+  const [authBusy, setAuthBusy] = useState<boolean>(false);
+  const [authError, setAuthError] = useState<string | null>(null);
   const [mailerConfig, setMailerConfig] = useState<{
     configured: boolean;
     provider: 'resend' | 'smtp' | 'draft-only';
     fromAddress: string | null;
+    requiresPasscode?: boolean;
+    authMode?: 'env' | 'claimed' | 'unclaimed';
+    authenticated?: boolean;
     backendUnavailable?: boolean;
   } | null>(null);
   const [sending, setSending] = useState<boolean>(false);
@@ -241,30 +249,123 @@ export const OutreachMailerPanel: React.FC = () => {
   const [dnsResult, setDnsResult] = useState<DnsCheckResult | null>(null);
   const [dnsError, setDnsError] = useState<string | null>(null);
 
-  useEffect(() => {
-    fetch('/api/email/config')
-      .then(async r => {
-        const parsed = await safeParseJsonResponse(r);
-        if (parsed.isNonJson || !parsed.ok) {
-          setMailerConfig({ configured: false, provider: 'draft-only', fromAddress: null, backendUnavailable: true });
-        } else {
-          setMailerConfig(parsed.data);
+  const loadMailerConfig = async (token: string | null) => {
+    try {
+      const headers: Record<string, string> = {};
+      if (token) headers['Authorization'] = `Bearer ${token}`;
+      const r = await fetch('/api/email/config', { headers });
+      const parsed = await safeParseJsonResponse(r);
+      if (parsed.isNonJson || !parsed.ok) {
+        setMailerConfig({ configured: false, provider: 'draft-only', fromAddress: null, backendUnavailable: true });
+      } else {
+        setMailerConfig(parsed.data);
+        if (token && !parsed.data?.authenticated) {
+          setAdminToken(null);
         }
-      })
-      .catch(() => setMailerConfig({ configured: false, provider: 'draft-only', fromAddress: null, backendUnavailable: true }));
-  }, []);
+      }
+    } catch {
+      setMailerConfig({ configured: false, provider: 'draft-only', fromAddress: null, backendUnavailable: true });
+    }
+  };
+
+  useEffect(() => {
+    loadMailerConfig(adminToken);
+  }, [adminToken]);
+
+  const handleClaimAdminPasscode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    if (passcodeInput.length < 8) {
+      setAuthError('Passcode must be at least 8 characters.');
+      return;
+    }
+    if (passcodeInput !== passcodeConfirm) {
+      setAuthError('Passcodes do not match.');
+      return;
+    }
+    setAuthBusy(true);
+    try {
+      const resp = await fetch('/api/email/claim-admin', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode: passcodeInput })
+      });
+      const parsed = await safeParseJsonResponse(resp);
+      if (parsed.isNonJson) {
+        setAuthError('Backend email server is unavailable on this URL.');
+      } else if (!parsed.ok || !parsed.data?.token) {
+        setAuthError(parsed.data?.error || 'Could not claim admin passcode.');
+      } else {
+        setPasscodeInput('');
+        setPasscodeConfirm('');
+        setAdminToken(parsed.data.token);
+      }
+    } catch (err: any) {
+      setAuthError(err?.message || 'Failed to save passcode.');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleUnlockOutreach = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    if (!passcodeInput) {
+      setAuthError('Enter your admin passcode.');
+      return;
+    }
+    setAuthBusy(true);
+    try {
+      const resp = await fetch('/api/email/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode: passcodeInput })
+      });
+      const parsed = await safeParseJsonResponse(resp);
+      if (parsed.isNonJson) {
+        setAuthError('Backend email server is unavailable on this URL.');
+      } else if (!parsed.ok || !parsed.data?.token) {
+        setAuthError(parsed.data?.error || 'Incorrect admin passcode.');
+      } else {
+        setPasscodeInput('');
+        setAdminToken(parsed.data.token);
+      }
+    } catch (err: any) {
+      setAuthError(err?.message || 'Unlock request failed.');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleLockOutreach = async () => {
+    const token = adminToken;
+    setAdminToken(null);
+    setSendFeedback(null);
+    setDeliveryStatus(null);
+    if (token) {
+      fetch('/api/email/logout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` }
+      }).catch(() => {});
+    }
+  };
 
   const handleCheckDomainDns = async () => {
     setCheckingDns(true);
     setDnsError(null);
     try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (adminToken) headers['Authorization'] = `Bearer ${adminToken}`;
       const resp = await fetch('/api/email/check-domain', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({ domain: domainToCheck })
       });
       const parsed = await safeParseJsonResponse(resp);
-      if (parsed.isNonJson) {
+      if (parsed.status === 401) {
+        setAdminToken(null);
+        setDnsError('Session expired or locked. Unlock with your admin passcode.');
+      } else if (parsed.isNonJson) {
         setDnsError('DNS check endpoint is not reachable on this URL (static/stale deployment). Use the Development App URL or redeploy the full-stack server.');
       } else if (!parsed.ok) {
         setDnsError(parsed.data?.error || 'Could not inspect domain DNS.');
@@ -283,9 +384,11 @@ export const OutreachMailerPanel: React.FC = () => {
     setSendFeedback(null);
     setDeliveryStatus(null);
     try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (adminToken) headers['Authorization'] = `Bearer ${adminToken}`;
       const resp = await fetch('/api/email/send', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           to: recipientEmail,
           subject: resolvedSubject,
@@ -294,7 +397,13 @@ export const OutreachMailerPanel: React.FC = () => {
         })
       });
       const parsed = await safeParseJsonResponse(resp);
-      if (parsed.isNonJson) {
+      if (parsed.status === 401) {
+        setAdminToken(null);
+        setSendFeedback({
+          type: 'error',
+          message: 'Admin passcode required or session expired. Unlock the Outreach Mailer to dispatch emails.'
+        });
+      } else if (parsed.isNonJson) {
         setSendFeedback({
           type: 'error',
           message: `This public URL does not have the email API server running (HTTP ${parsed.status}: "${parsed.rawSnippet || 'Non-JSON response'}"). Open your private Development URL to send via Resend, or use "Open Mail App" / ".EML" here.`
@@ -324,9 +433,13 @@ export const OutreachMailerPanel: React.FC = () => {
     if (!lastMessageId) return;
     setCheckingDelivery(true);
     try {
-      const resp = await fetch(`/api/email/status/${encodeURIComponent(lastMessageId)}`);
+      const headers: Record<string, string> = {};
+      if (adminToken) headers['Authorization'] = `Bearer ${adminToken}`;
+      const resp = await fetch(`/api/email/status/${encodeURIComponent(lastMessageId)}`, { headers });
       const parsed = await safeParseJsonResponse(resp);
-      if (!parsed.isNonJson && parsed.ok) {
+      if (parsed.status === 401) {
+        setAdminToken(null);
+      } else if (!parsed.isNonJson && parsed.ok) {
         setDeliveryStatus({
           lastEvent: parsed.data.lastEvent,
           from: parsed.data.from,
@@ -381,8 +494,21 @@ export const OutreachMailerPanel: React.FC = () => {
           </p>
         </div>
 
-        <div className="p-3.5 bg-slate-950 border border-slate-800 rounded-2xl shrink-0 space-y-1 text-xs">
-          <span className="text-[10px] text-slate-500 uppercase font-bold block">Server Mailer Status</span>
+        <div className="p-3.5 bg-slate-950 border border-slate-800 rounded-2xl shrink-0 space-y-1.5 text-xs">
+          <div className="flex items-center justify-between gap-3">
+            <span className="text-[10px] text-slate-500 uppercase font-bold block">Server Mailer Status</span>
+            {adminToken && (
+              <button
+                type="button"
+                onClick={handleLockOutreach}
+                className="text-[10px] font-bold text-slate-400 hover:text-white flex items-center gap-1 cursor-pointer"
+                title="Lock outreach mailer"
+              >
+                <Lock className="w-3 h-3" />
+                Lock
+              </button>
+            )}
+          </div>
           {mailerConfig?.configured ? (
             <span className="text-emerald-400 font-bold flex items-center gap-1.5">
               <CheckCircle2 className="w-4 h-4" />
@@ -396,7 +522,9 @@ export const OutreachMailerPanel: React.FC = () => {
           )}
           <span className="text-[10px] text-slate-500 block font-sans">
             {mailerConfig?.configured
-              ? `From: ${mailerConfig.fromAddress || 'Configured Sender'}`
+              ? (adminToken
+                  ? `From: ${mailerConfig.fromAddress || 'info@aigenesis.tech'}`
+                  : 'Admin passcode required to unlock dispatch')
               : mailerConfig?.backendUnavailable
               ? 'Email API unavailable on this URL — use Dev URL or Open Mail App / .EML'
               : 'Add RESEND_API_KEY or SMTP_* in Secrets for server send'}
@@ -404,7 +532,92 @@ export const OutreachMailerPanel: React.FC = () => {
         </div>
       </div>
 
-      {/* Main Two-Column Composer & Deliverability / DNS Auditor */}
+      {/* Admin Passcode Gate when backend is online and session is locked */}
+      {!mailerConfig?.backendUnavailable && !adminToken ? (
+        <div className="max-w-lg mx-auto bg-slate-900 border border-slate-800 rounded-3xl p-6 sm:p-8 space-y-5 shadow-xl">
+          <div className="flex items-center gap-3">
+            <div className="p-3 rounded-2xl bg-cyan-500/10 border border-cyan-500/30 text-cyan-400">
+              <KeyRound className="w-5 h-5" />
+            </div>
+            <div>
+              <h4 className="text-base font-extrabold text-white">
+                {mailerConfig?.authMode === 'unclaimed'
+                  ? 'Set Outreach Admin Passcode'
+                  : 'Unlock Outreach Mailer'}
+              </h4>
+              <p className="text-xs text-slate-400 font-sans">
+                {mailerConfig?.authMode === 'unclaimed'
+                  ? 'First-run setup: create an admin passcode (min 8 characters) to lock Resend email dispatch. Setting OUTREACH_ADMIN_PASSCODE in Secrets overrides this.'
+                  : 'Enter your admin passcode to unlock server-side Resend sending and domain diagnostics.'}
+              </p>
+            </div>
+          </div>
+
+          {authError && (
+            <div className="p-3 bg-rose-950/60 border border-rose-500/40 rounded-xl text-xs text-rose-300 font-sans">
+              {authError}
+            </div>
+          )}
+
+          {mailerConfig?.authMode === 'unclaimed' ? (
+            <form onSubmit={handleClaimAdminPasscode} className="space-y-3 text-xs">
+              <div>
+                <label className="text-[10px] text-slate-400 uppercase font-bold block mb-1">Create Admin Passcode</label>
+                <input
+                  type="password"
+                  value={passcodeInput}
+                  onChange={e => setPasscodeInput(e.target.value)}
+                  placeholder="Minimum 8 characters"
+                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2.5 text-white font-mono text-xs focus:border-cyan-500 focus:outline-none"
+                  required
+                />
+              </div>
+              <div>
+                <label className="text-[10px] text-slate-400 uppercase font-bold block mb-1">Confirm Passcode</label>
+                <input
+                  type="password"
+                  value={passcodeConfirm}
+                  onChange={e => setPasscodeConfirm(e.target.value)}
+                  placeholder="Re-enter passcode"
+                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2.5 text-white font-mono text-xs focus:border-cyan-500 focus:outline-none"
+                  required
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={authBusy}
+                className="w-full py-3 px-4 bg-gradient-to-r from-emerald-500 to-cyan-500 hover:from-emerald-400 hover:to-cyan-400 disabled:bg-slate-800 text-slate-950 font-extrabold text-xs rounded-xl flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <Unlock className="w-4 h-4" />
+                {authBusy ? 'Saving Passcode...' : 'Claim Admin Passcode & Unlock'}
+              </button>
+            </form>
+          ) : (
+            <form onSubmit={handleUnlockOutreach} className="space-y-3 text-xs">
+              <div>
+                <label className="text-[10px] text-slate-400 uppercase font-bold block mb-1">Admin Passcode</label>
+                <input
+                  type="password"
+                  value={passcodeInput}
+                  onChange={e => setPasscodeInput(e.target.value)}
+                  placeholder="Enter outreach admin passcode"
+                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2.5 text-white font-mono text-xs focus:border-cyan-500 focus:outline-none"
+                  required
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={authBusy}
+                className="w-full py-3 px-4 bg-gradient-to-r from-emerald-500 to-cyan-500 hover:from-emerald-400 hover:to-cyan-400 disabled:bg-slate-800 text-slate-950 font-extrabold text-xs rounded-xl flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <Unlock className="w-4 h-4" />
+                {authBusy ? 'Verifying...' : 'Unlock Outreach Mailer'}
+              </button>
+            </form>
+          )}
+        </div>
+      ) : (
+      /* Main Two-Column Composer & Deliverability / DNS Auditor */
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         {/* Left: Template Picker, Personalization & Live Plain-Text Editor */}
         <div className="lg:col-span-7 bg-slate-900 border border-slate-800 rounded-3xl p-6 space-y-5">
@@ -762,6 +975,7 @@ export const OutreachMailerPanel: React.FC = () => {
           </div>
         </div>
       </div>
+      )}
     </div>
   );
 };

@@ -1,5 +1,7 @@
 import express from "express";
 import path from "path";
+import fs from "fs";
+import crypto from "crypto";
 import dns from "dns";
 import dotenv from "dotenv";
 import nodemailer from "nodemailer";
@@ -1444,8 +1446,129 @@ app.get("/sitemap.xml", (req, res) => {
 });
 
 // ============================================================================
-// HIGH-DELIVERABILITY 1:1 OUTREACH & DOMAIN AUTHENTICATION ENDPOINTS
+// HIGH-DELIVERABILITY 1:1 OUTREACH, ADMIN PASSCODE AUTH & DOMAIN CHECKS
 // ============================================================================
+
+const ADMIN_DATA_DIR = path.join(process.cwd(), "data");
+const OUTREACH_ADMIN_FILE = path.join(ADMIN_DATA_DIR, "outreach_admin.json");
+const OUTREACH_SESSION_SECRET =
+  (process.env.ADMIN_SESSION_SECRET || "").trim() || crypto.randomBytes(32).toString("hex");
+const revokedOutreachTokens = new Set<string>();
+const outreachLoginAttempts = new Map<string, { count: number; resetAt: number }>();
+
+function getEnvOutreachPasscode(): string | null {
+  const val = (process.env.OUTREACH_ADMIN_PASSCODE || process.env.outreach_admin_passcode || "").trim();
+  return val.length > 0 ? val : null;
+}
+
+function getOutreachAuthMode(): "env" | "claimed" | "unclaimed" {
+  if (getEnvOutreachPasscode()) return "env";
+  if (fs.existsSync(OUTREACH_ADMIN_FILE)) return "claimed";
+  return "unclaimed";
+}
+
+function verifyOutreachPasscode(candidate: string): boolean {
+  const envPass = getEnvOutreachPasscode();
+  if (envPass) {
+    const a = crypto.createHash("sha256").update(candidate).digest();
+    const b = crypto.createHash("sha256").update(envPass).digest();
+    return crypto.timingSafeEqual(a, b);
+  }
+
+  if (!fs.existsSync(OUTREACH_ADMIN_FILE)) return false;
+  try {
+    const stored = JSON.parse(fs.readFileSync(OUTREACH_ADMIN_FILE, "utf-8"));
+    if (!stored?.salt || !stored?.hash) return false;
+    const derived = crypto.scryptSync(candidate, stored.salt, 64);
+    const expected = Buffer.from(stored.hash, "hex");
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
+function issueOutreachBearerToken(): { token: string; expiresAt: number } {
+  const expiresAt = Date.now() + 8 * 60 * 60 * 1000;
+  const payload = {
+    role: "outreach_admin",
+    jti: crypto.randomBytes(12).toString("hex"),
+    exp: expiresAt,
+  };
+  const encodedPayload = Buffer.from(JSON.stringify(payload), "utf-8").toString("base64url");
+  const sig = crypto
+    .createHmac("sha256", OUTREACH_SESSION_SECRET)
+    .update(encodedPayload)
+    .digest("base64url");
+  return { token: `${encodedPayload}.${sig}`, expiresAt };
+}
+
+function verifyOutreachBearerToken(req: express.Request): { valid: boolean; jti?: string } {
+  const authHeader = String(req.headers["authorization"] || "");
+  if (!authHeader.startsWith("Bearer ")) return { valid: false };
+  const token = authHeader.slice(7).trim();
+  const parts = token.split(".");
+  if (parts.length !== 2) return { valid: false };
+
+  const [encodedPayload, providedSig] = parts;
+  const expectedSig = crypto
+    .createHmac("sha256", OUTREACH_SESSION_SECRET)
+    .update(encodedPayload)
+    .digest("base64url");
+
+  const a = Buffer.from(providedSig, "utf-8");
+  const b = Buffer.from(expectedSig, "utf-8");
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return { valid: false };
+  }
+
+  try {
+    const payload = JSON.parse(Buffer.from(encodedPayload, "base64url").toString("utf-8"));
+    if (payload?.role !== "outreach_admin" || typeof payload?.exp !== "number" || payload.exp <= Date.now()) {
+      return { valid: false };
+    }
+    if (!payload.jti || revokedOutreachTokens.has(payload.jti)) {
+      return { valid: false };
+    }
+    return { valid: true, jti: payload.jti };
+  } catch {
+    return { valid: false };
+  }
+}
+
+function requireOutreachAdmin(req: express.Request, res: express.Response, next: express.NextFunction) {
+  const verification = verifyOutreachBearerToken(req);
+  if (!verification.valid) {
+    return res.status(401).json({
+      error: "Admin passcode required to access outreach email actions.",
+      requiresPasscode: true,
+    });
+  }
+  next();
+}
+
+function checkOutreachRateLimit(ip: string): { allowed: boolean; retryAfterSec?: number } {
+  const now = Date.now();
+  const record = outreachLoginAttempts.get(ip);
+  if (!record || now > record.resetAt) {
+    return { allowed: true };
+  }
+  if (record.count >= 8) {
+    return { allowed: false, retryAfterSec: Math.ceil((record.resetAt - now) / 1000) };
+  }
+  return { allowed: true };
+}
+
+function recordOutreachFailure(ip: string) {
+  const now = Date.now();
+  const WINDOW_MS = 15 * 60 * 1000;
+  const existing = outreachLoginAttempts.get(ip);
+  if (!existing || now > existing.resetAt) {
+    outreachLoginAttempts.set(ip, { count: 1, resetAt: now + WINDOW_MS });
+  } else {
+    existing.count += 1;
+  }
+}
 
 function resolveConfiguredFromAddress(): string | null {
   const candidates = [
@@ -1459,7 +1582,97 @@ function resolveConfiguredFromAddress(): string | null {
   return candidates.find((v) => v.includes("@")) || candidates[0] || null;
 }
 
-app.get("/api/email/config", (_req, res) => {
+app.get("/api/email/auth-status", (req, res) => {
+  res.json({
+    mode: getOutreachAuthMode(),
+    authenticated: verifyOutreachBearerToken(req).valid,
+  });
+});
+
+app.post("/api/email/claim-admin", (req, res) => {
+  if (getEnvOutreachPasscode()) {
+    return res.status(403).json({
+      error: "Admin passcode is already managed via server Secrets (OUTREACH_ADMIN_PASSCODE).",
+    });
+  }
+
+  const passcode = String(req.body?.passcode || "");
+  if (passcode.length < 8 || passcode.length > 128) {
+    return res.status(400).json({ error: "Passcode must be between 8 and 128 characters." });
+  }
+
+  try {
+    if (!fs.existsSync(ADMIN_DATA_DIR)) {
+      fs.mkdirSync(ADMIN_DATA_DIR, { recursive: true });
+    }
+    const salt = crypto.randomBytes(16).toString("hex");
+    const hash = crypto.scryptSync(passcode, salt, 64).toString("hex");
+    fs.writeFileSync(
+      OUTREACH_ADMIN_FILE,
+      JSON.stringify({ salt, hash, claimedAt: new Date().toISOString() }, null, 2),
+      { encoding: "utf-8", flag: "wx" }
+    );
+
+    const session = issueOutreachBearerToken();
+    return res.json({
+      claimed: true,
+      authenticated: true,
+      mode: "claimed",
+      token: session.token,
+      expiresAt: session.expiresAt,
+    });
+  } catch (err: any) {
+    if (err?.code === "EEXIST") {
+      return res.status(403).json({
+        error: "Admin passcode has already been claimed. Enter your passcode to unlock.",
+      });
+    }
+    return res.status(500).json({ error: "Failed to save admin passcode." });
+  }
+});
+
+app.post("/api/email/login", (req, res) => {
+  const ip = req.ip || (req.headers["x-forwarded-for"] as string) || "unknown";
+  const rate = checkOutreachRateLimit(ip);
+  if (!rate.allowed) {
+    return res.status(429).json({
+      error: `Too many failed passcode attempts. Try again in ${rate.retryAfterSec}s.`,
+    });
+  }
+
+  const mode = getOutreachAuthMode();
+  if (mode === "unclaimed") {
+    return res.status(400).json({
+      error: "Admin passcode has not been set up yet. Complete first-run setup first.",
+      mode: "unclaimed",
+    });
+  }
+
+  const passcode = String(req.body?.passcode || "");
+  if (!passcode || !verifyOutreachPasscode(passcode)) {
+    recordOutreachFailure(ip);
+    return res.status(401).json({ error: "Incorrect admin passcode." });
+  }
+
+  outreachLoginAttempts.delete(ip);
+  const session = issueOutreachBearerToken();
+  return res.json({
+    authenticated: true,
+    mode,
+    token: session.token,
+    expiresAt: session.expiresAt,
+  });
+});
+
+app.post("/api/email/logout", (req, res) => {
+  const verified = verifyOutreachBearerToken(req);
+  if (verified.valid && verified.jti) {
+    revokedOutreachTokens.add(verified.jti);
+  }
+  return res.json({ ok: true });
+});
+
+app.get("/api/email/config", (req, res) => {
   const hasResend = Boolean(process.env.RESEND_API_KEY || process.env.resend_api_key);
   const hasSmtp = Boolean(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS);
   const provider = hasResend ? "resend" : hasSmtp ? "smtp" : "draft-only";
@@ -1469,14 +1682,19 @@ app.get("/api/email/config", (_req, res) => {
       ? configuredFrom
       : "info@aigenesis.tech";
 
+  const isAdmin = verifyOutreachBearerToken(req).valid;
+
   res.json({
     configured: hasResend || hasSmtp,
     provider,
-    fromAddress: hasResend || hasSmtp ? effectiveFrom : null,
+    fromAddress: isAdmin && (hasResend || hasSmtp) ? effectiveFrom : null,
+    requiresPasscode: true,
+    authMode: getOutreachAuthMode(),
+    authenticated: isAdmin,
   });
 });
 
-app.post("/api/email/check-domain", async (req, res) => {
+app.post("/api/email/check-domain", requireOutreachAdmin, async (req, res) => {
   try {
     const rawDomain = String(req.body?.domain || "").trim().toLowerCase();
     const cleanDomain = rawDomain
@@ -1557,7 +1775,7 @@ app.post("/api/email/check-domain", async (req, res) => {
   }
 });
 
-app.post("/api/email/send", async (req, res) => {
+app.post("/api/email/send", requireOutreachAdmin, async (req, res) => {
   try {
     const { to, subject, body, replyTo } = req.body || {};
     const recipient = String(to || "").trim();
@@ -1654,7 +1872,7 @@ app.post("/api/email/send", async (req, res) => {
   }
 });
 
-app.get("/api/email/status/:id", async (req, res) => {
+app.get("/api/email/status/:id", requireOutreachAdmin, async (req, res) => {
   try {
     const emailId = String(req.params.id || "").trim();
     const resendApiKey = process.env.RESEND_API_KEY || process.env.resend_api_key;
