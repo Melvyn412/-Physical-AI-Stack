@@ -2,8 +2,9 @@
   "buildCommand": "npm run build",
   "outputDirectory": "dist",
   "rewrites": [
-    { "source": "/robots.txt", "destination": "/api/robots" },
-    { "source": "/sitemap.xml", "destination": "/api/sitemap" },
+    { "source": "/api/(.*)", "destination": "/api/index?__route=$1" },
+    { "source": "/robots.txt", "destination": "/api/index?__route=robots.txt" },
+    { "source": "/sitemap.xml", "destination": "/api/index?__route=sitemap.xml" },
     { "source": "/((?!assets/|api/).*)", "destination": "/index.html" }
   ]
 }
