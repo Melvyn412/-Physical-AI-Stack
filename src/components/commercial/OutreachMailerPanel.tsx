@@ -109,6 +109,16 @@ interface DnsCheckResult {
   dkim: { found: boolean; selectors: { selector: string; record: string }[] };
 }
 
+async function safeParseJsonResponse(resp: Response): Promise<{ ok: boolean; status: number; data: any; isNonJson: boolean; rawSnippet: string }> {
+  const text = await resp.text();
+  try {
+    const data = text ? JSON.parse(text) : {};
+    return { ok: resp.ok, status: resp.status, data, isNonJson: false, rawSnippet: text.slice(0, 120) };
+  } catch {
+    return { ok: false, status: resp.status, data: null, isNonJson: true, rawSnippet: text.trim().slice(0, 120) };
+  }
+}
+
 export const OutreachMailerPanel: React.FC = () => {
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>('cobot-iso10218');
   const [firstName, setFirstName] = useState<string>('Alex');
@@ -159,6 +169,7 @@ export const OutreachMailerPanel: React.FC = () => {
     configured: boolean;
     provider: 'resend' | 'smtp' | 'draft-only';
     fromAddress: string | null;
+    backendUnavailable?: boolean;
   } | null>(null);
   const [sending, setSending] = useState<boolean>(false);
   const [sendFeedback, setSendFeedback] = useState<{ type: 'success' | 'info' | 'error'; message: string } | null>(null);
@@ -232,9 +243,15 @@ export const OutreachMailerPanel: React.FC = () => {
 
   useEffect(() => {
     fetch('/api/email/config')
-      .then(r => r.json())
-      .then(data => setMailerConfig(data))
-      .catch(() => setMailerConfig({ configured: false, provider: 'draft-only', fromAddress: null }));
+      .then(async r => {
+        const parsed = await safeParseJsonResponse(r);
+        if (parsed.isNonJson || !parsed.ok) {
+          setMailerConfig({ configured: false, provider: 'draft-only', fromAddress: null, backendUnavailable: true });
+        } else {
+          setMailerConfig(parsed.data);
+        }
+      })
+      .catch(() => setMailerConfig({ configured: false, provider: 'draft-only', fromAddress: null, backendUnavailable: true }));
   }, []);
 
   const handleCheckDomainDns = async () => {
@@ -246,11 +263,13 @@ export const OutreachMailerPanel: React.FC = () => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ domain: domainToCheck })
       });
-      const data = await resp.json();
-      if (!resp.ok) {
-        setDnsError(data.error || 'Could not inspect domain DNS.');
+      const parsed = await safeParseJsonResponse(resp);
+      if (parsed.isNonJson) {
+        setDnsError('DNS check endpoint is not reachable on this URL (static/stale deployment). Use the Development App URL or redeploy the full-stack server.');
+      } else if (!parsed.ok) {
+        setDnsError(parsed.data?.error || 'Could not inspect domain DNS.');
       } else {
-        setDnsResult(data);
+        setDnsResult(parsed.data);
       }
     } catch (err: any) {
       setDnsError(err?.message || 'DNS check request failed.');
@@ -274,19 +293,24 @@ export const OutreachMailerPanel: React.FC = () => {
           replyTo: replyTo.trim() || undefined
         })
       });
-      const data = await resp.json();
-      if (!resp.ok) {
-        setSendFeedback({ type: 'error', message: data.error || 'Email dispatch failed.' });
-      } else if (data.sent) {
-        setLastMessageId(data.provider === 'resend' ? data.messageId : null);
+      const parsed = await safeParseJsonResponse(resp);
+      if (parsed.isNonJson) {
+        setSendFeedback({
+          type: 'error',
+          message: `This public URL does not have the email API server running (HTTP ${parsed.status}: "${parsed.rawSnippet || 'Non-JSON response'}"). Open your private Development URL to send via Resend, or use "Open Mail App" / ".EML" here.`
+        });
+      } else if (!parsed.ok) {
+        setSendFeedback({ type: 'error', message: parsed.data?.error || 'Email dispatch failed.' });
+      } else if (parsed.data?.sent) {
+        setLastMessageId(parsed.data.provider === 'resend' ? parsed.data.messageId : null);
         setSendFeedback({
           type: 'success',
-          message: `Dispatched plain-text 1:1 email via ${data.provider.toUpperCase()} from ${data.from} to ${data.to} (ID: ${data.messageId}). Check Gmail Spam/All Mail if not in Primary.`
+          message: `Dispatched plain-text 1:1 email via ${parsed.data.provider.toUpperCase()} from ${parsed.data.from} to ${parsed.data.to} (ID: ${parsed.data.messageId}). Check Gmail Spam/All Mail if not in Primary.`
         });
       } else {
         setSendFeedback({
           type: 'info',
-          message: data.message || 'Server mail credentials not set yet — use "Open in Mail App" or download the .eml draft below.'
+          message: parsed.data?.message || 'Server mail credentials not set yet — use "Open in Mail App" or download the .eml draft below.'
         });
       }
     } catch (err: any) {
@@ -301,12 +325,12 @@ export const OutreachMailerPanel: React.FC = () => {
     setCheckingDelivery(true);
     try {
       const resp = await fetch(`/api/email/status/${encodeURIComponent(lastMessageId)}`);
-      const data = await resp.json();
-      if (resp.ok) {
+      const parsed = await safeParseJsonResponse(resp);
+      if (!parsed.isNonJson && parsed.ok) {
         setDeliveryStatus({
-          lastEvent: data.lastEvent,
-          from: data.from,
-          to: Array.isArray(data.to) ? data.to : [String(data.to || '')]
+          lastEvent: parsed.data.lastEvent,
+          from: parsed.data.from,
+          to: Array.isArray(parsed.data.to) ? parsed.data.to : [String(parsed.data.to || '')]
         });
       }
     } catch {
@@ -373,6 +397,8 @@ export const OutreachMailerPanel: React.FC = () => {
           <span className="text-[10px] text-slate-500 block font-sans">
             {mailerConfig?.configured
               ? `From: ${mailerConfig.fromAddress || 'Configured Sender'}`
+              : mailerConfig?.backendUnavailable
+              ? 'Email API unavailable on this URL — use Dev URL or Open Mail App / .EML'
               : 'Add RESEND_API_KEY or SMTP_* in Secrets for server send'}
           </span>
         </div>
