@@ -81,6 +81,7 @@ export const PayPalCheckoutModal: React.FC<PayPalCheckoutModalProps> = ({
   const [isLoading, setIsLoading] = useState(false);
   const [isSdkLoading, setIsSdkLoading] = useState(false);
   const [sdkReady, setSdkReady] = useState(false);
+  const [sdkFailed, setSdkFailed] = useState(false);
   const [pendingApprovalUrl, setPendingApprovalUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [successData, setSuccessData] = useState<{
@@ -141,12 +142,16 @@ export const PayPalCheckoutModal: React.FC<PayPalCheckoutModalProps> = ({
       setIsLoading(false);
       setIsSdkLoading(false);
       setSdkReady(false);
+      setSdkFailed(false);
       setPendingApprovalUrl(null);
       return;
     }
 
     fetch('/api/paypal/config')
-      .then(res => res.json())
+      .then(async res => {
+        const text = await res.text();
+        return text ? JSON.parse(text) : {};
+      })
       .then(data => setPaypalConfig(data))
       .catch(() => setPaypalConfig({ configured: false, clientId: null, fullClientId: null, mode: 'sandbox' }));
   }, [isOpen]);
@@ -259,22 +264,26 @@ export const PayPalCheckoutModal: React.FC<PayPalCheckoutModalProps> = ({
         await instance.render(paypalButtonsContainerRef.current);
         if (!cancelled) {
           setSdkReady(true);
+          setSdkFailed(false);
           setIsSdkLoading(false);
         }
       } catch (err: any) {
         if (!cancelled) {
           setIsSdkLoading(false);
           setSdkReady(false);
-          setError(err?.message || 'Could not initialize PayPal Live Smart Buttons. Use Hosted Checkout below.');
+          setSdkFailed(true);
+          setError(err?.message || null);
         }
       }
     };
 
+    const trimmedClientId = paypalConfig.fullClientId.trim();
     const existingScript = document.getElementById('paypal-live-sdk-script') as HTMLScriptElement | null;
-    const expectedSrc = `https://www.paypal.com/sdk/js?client-id=${encodeURIComponent(paypalConfig.fullClientId)}&currency=${encodeURIComponent(currency)}&intent=capture`;
+    const expectedSrc = `https://www.paypal.com/sdk/js?client-id=${encodeURIComponent(trimmedClientId)}&currency=${encodeURIComponent(currency)}&intent=capture&components=buttons`;
 
     if (existingScript && existingScript.src === expectedSrc && window.paypal) {
       setIsSdkLoading(true);
+      setSdkFailed(false);
       renderButtons();
     } else {
       if (existingScript) {
@@ -283,6 +292,7 @@ export const PayPalCheckoutModal: React.FC<PayPalCheckoutModalProps> = ({
       }
       setIsSdkLoading(true);
       setSdkReady(false);
+      setSdkFailed(false);
       const script = document.createElement('script');
       script.id = 'paypal-live-sdk-script';
       script.src = expectedSrc;
@@ -294,7 +304,7 @@ export const PayPalCheckoutModal: React.FC<PayPalCheckoutModalProps> = ({
         if (!cancelled) {
           setIsSdkLoading(false);
           setSdkReady(false);
-          setError('Could not load PayPal Live SDK (check PAYPAL_CLIENT_ID or use Hosted PayPal Checkout below).');
+          setSdkFailed(true);
         }
       };
       document.body.appendChild(script);
@@ -665,17 +675,26 @@ export const PayPalCheckoutModal: React.FC<PayPalCheckoutModalProps> = ({
                     Complete Live Payment via PayPal (£{currentPrice} {currency})
                   </span>
 
-                  <div className="p-3 rounded-2xl bg-white/95 border border-slate-700 min-h-[110px] flex flex-col justify-center">
-                    {isSdkLoading && !sdkReady && (
-                      <div className="flex items-center justify-center gap-2 py-4 text-slate-600 text-xs font-sans">
-                        <Loader2 className="w-4 h-4 animate-spin text-[#003087]" />
-                        <span>Loading PayPal Live Checkout...</span>
-                      </div>
-                    )}
-                    <div ref={paypalButtonsContainerRef} id="paypal-live-buttons-container" />
-                  </div>
+                  {!sdkFailed ? (
+                    <div className="p-3 rounded-2xl bg-white/95 border border-slate-700 min-h-[110px] flex flex-col justify-center">
+                      {isSdkLoading && !sdkReady && (
+                        <div className="flex items-center justify-center gap-2 py-4 text-slate-600 text-xs font-sans">
+                          <Loader2 className="w-4 h-4 animate-spin text-[#003087]" />
+                          <span>Loading PayPal Live Checkout...</span>
+                        </div>
+                      )}
+                      <div ref={paypalButtonsContainerRef} id="paypal-live-buttons-container" />
+                    </div>
+                  ) : (
+                    <div className="p-3.5 bg-slate-950 border border-slate-800 rounded-2xl text-xs text-slate-300 font-sans space-y-1">
+                      <div className="font-bold text-cyan-300">PayPal Hosted Checkout Ready</div>
+                      <p className="text-[11px] text-slate-400">
+                        Embedded PayPal buttons were blocked by browser tracking protection or client configuration—use the direct PayPal.com checkout button below to pay securely.
+                      </p>
+                    </div>
+                  )}
 
-                  {/* Iframe / Popup-blocker fallback via direct PayPal hosted checkout link */}
+                  {/* Direct PayPal Hosted Checkout (server-created live order + top-level paypal.com approval) */}
                   <div className="pt-1 space-y-2">
                     {pendingApprovalUrl ? (
                       <a
@@ -683,7 +702,7 @@ export const PayPalCheckoutModal: React.FC<PayPalCheckoutModalProps> = ({
                         href={pendingApprovalUrl}
                         target="_top"
                         rel="noopener noreferrer"
-                        className="w-full py-3 px-4 bg-[#FFC439] hover:bg-[#F2BA36] text-[#003087] font-bold rounded-xl shadow-md transition-all flex items-center justify-center gap-2 text-xs"
+                        className="w-full py-3.5 px-4 bg-[#FFC439] hover:bg-[#F2BA36] text-[#003087] font-bold rounded-xl shadow-md transition-all flex items-center justify-center gap-2 text-sm"
                       >
                         <span>Continue to PayPal.com to Approve Payment</span>
                         <ExternalLink className="w-4 h-4" />
@@ -694,10 +713,25 @@ export const PayPalCheckoutModal: React.FC<PayPalCheckoutModalProps> = ({
                         id="btn-paypal-hosted-fallback"
                         disabled={isLoading}
                         onClick={handleCreateLiveHostedOrder}
-                        className="w-full py-2.5 px-4 bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold rounded-xl border border-slate-700 transition-all flex items-center justify-center gap-2 text-xs disabled:opacity-50 cursor-pointer"
+                        className={`w-full px-4 rounded-xl transition-all flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer ${
+                          sdkFailed
+                            ? 'py-3.5 bg-[#FFC439] hover:bg-[#F2BA36] text-[#003087] font-bold text-sm shadow-md'
+                            : 'py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold border border-slate-700 text-xs'
+                        }`}
                       >
                         {isLoading ? (
                           <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : sdkFailed ? (
+                          <>
+                            <span className="font-extrabold italic tracking-tight text-base">
+                              <span className="text-[#003087]">Pay</span>
+                              <span className="text-[#0079C1]">Pal</span>
+                            </span>
+                            <span className="text-xs font-semibold text-slate-900 font-sans">
+                              Checkout on PayPal.com (£{currentPrice} {currency})
+                            </span>
+                            <ExternalLink className="w-4 h-4 text-[#003087]" />
+                          </>
                         ) : (
                           <>
                             <ExternalLink className="w-3.5 h-3.5 text-cyan-400" />
