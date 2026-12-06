@@ -2,7 +2,9 @@ import fs from 'fs';
 import path from 'path';
 import { IdentifiedCompany, VisitorSessionEvent, AnalyticsSummary } from '../types';
 
-const DATA_DIR = path.join(process.cwd(), 'data');
+const DATA_DIR = process.env.VERCEL
+  ? path.join('/tmp', 'aigenesis-data')
+  : path.join(process.cwd(), 'data');
 const ANALYTICS_FILE = path.join(DATA_DIR, 'visitor_analytics.json');
 
 // Ensure data directory exists

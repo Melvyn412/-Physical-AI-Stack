@@ -5,7 +5,6 @@ import crypto from "crypto";
 import dns from "dns";
 import dotenv from "dotenv";
 import nodemailer from "nodemailer";
-import { createServer as createViteServer } from "vite";
 import { GoogleGenAI, Type } from "@google/genai";
 import { SubscriptionDatabase, StoredSubscription } from "./src/db/subscriptionStore";
 import { AnalyticsDatabase } from "./src/db/analyticsStore";
@@ -1449,7 +1448,9 @@ app.get("/sitemap.xml", (req, res) => {
 // HIGH-DELIVERABILITY 1:1 OUTREACH, ADMIN PASSCODE AUTH & DOMAIN CHECKS
 // ============================================================================
 
-const ADMIN_DATA_DIR = path.join(process.cwd(), "data");
+const ADMIN_DATA_DIR = process.env.VERCEL
+  ? path.join("/tmp", "aigenesis-data")
+  : path.join(process.cwd(), "data");
 const OUTREACH_ADMIN_FILE = path.join(ADMIN_DATA_DIR, "outreach_admin.json");
 const OUTREACH_SESSION_SECRET =
   (process.env.ADMIN_SESSION_SECRET || "").trim() || crypto.randomBytes(32).toString("hex");
@@ -1905,7 +1906,8 @@ app.get("/api/email/status/:id", requireOutreachAdmin, async (req, res) => {
 
 
 async function startServer() {
-  if (process.env.NODE_ENV !== "production") {
+  if (process.env.NODE_ENV !== "production" && !process.env.VERCEL) {
+    const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: "spa",
@@ -1924,4 +1926,8 @@ async function startServer() {
   });
 }
 
-startServer();
+if (!process.env.VERCEL) {
+  startServer();
+}
+
+export default app;

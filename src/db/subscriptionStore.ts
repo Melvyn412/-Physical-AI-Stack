@@ -29,7 +29,9 @@ export interface WebhookLog {
   payloadExcerpt: any;
 }
 
-const DATA_DIR = path.join(process.cwd(), 'data');
+const DATA_DIR = process.env.VERCEL
+  ? path.join('/tmp', 'aigenesis-data')
+  : path.join(process.cwd(), 'data');
 const DB_FILE = path.join(DATA_DIR, 'subscriptions.json');
 const LOGS_FILE = path.join(DATA_DIR, 'webhook_logs.json');
 
