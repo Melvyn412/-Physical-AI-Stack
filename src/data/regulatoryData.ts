@@ -1,4 +1,28 @@
-export type ComplianceStandardId = 'ISO_10218' | 'ISO_3691_4' | 'FDA_21CFR820' | 'STANAG_4586';
+export type ComplianceStandardId = 'ISO_10218' | 'ISO_3691_4' | 'FDA_21CFR820' | 'STANAG_4586' | 'EU_2023_1230';
+
+export interface Iso13849Assessment {
+  category: 'B' | '1' | '2' | '3' | '4';
+  requiredPl: 'a' | 'b' | 'c' | 'd' | 'e';
+  achievedPl: 'a' | 'b' | 'c' | 'd' | 'e' | 'Below PLa';
+  mttfdSymmetrizedYears: number;
+  dcAvgPct: number;
+  ccfScore: number;
+  pfhdPerHour: string;
+  compliant: boolean;
+}
+
+export interface Iso15066Assessment {
+  bodyRegion: string;
+  contactMode: 'transient' | 'quasi_static';
+  effectiveMassKg: number;
+  contactAreaCm2: number;
+  peakForceN: number;
+  forceLimitN: number;
+  peakPressureNCm2: number;
+  pressureLimitNCm2: number;
+  maxSafeVelocityMs: number;
+  compliant: boolean;
+}
 
 export interface RobotTelemetryParams {
   maxForceN: number;
@@ -817,6 +841,202 @@ actuator_thermal_limit_c: 74.0`,
         physicsTestId: 'SCIF-AIRGAP-VERIFICATION',
         measuredDelta: '0 egress bytes · 100% geofence',
         sha256: 'd8e8fca2dc0f896fd7cb4cb0031ba2491234567890abcdef1234567890abcdef',
+      },
+    ],
+  },
+
+  EU_2023_1230: {
+    id: 'EU_2023_1230',
+    shortName: 'EU Machinery Reg 2023/1230',
+    fullName: 'EU Machinery Regulation (EU) 2023/1230 — Autonomous & AI-Driven Robotics CE Technical File',
+    notifiedBodies: 'EU Notified Bodies (TÜV, BSI, DEKRA) · Mandatory Jan 20, 2027 · EU AI Act Annex I',
+    dossierType: 'EU 2023/1230 Annex IV Technical File & Digital EU Declaration of Conformity',
+    robotPresetName: 'Autonomous Logistics & Collaborative AI Workcell (EU CE 2027)',
+    defaultTargetApp: 'CE-Marked Autonomous Cobot / Mobile Manipulator with Adaptive AI Policy',
+    defaultParams: {
+      maxForceN: 124,
+      maxVelocityMs: 0.44,
+      stoppingDistanceMm: 68,
+      controlFreqHz: 1000,
+      jitterMs: 0.88,
+      simToRealDeltaPct: 1.5,
+      singularityDetJ: 0.08,
+      thermalCeilingC: 62,
+    },
+    recommendedSafeParams: {
+      maxForceN: 112,
+      maxVelocityMs: 0.36,
+      stoppingDistanceMm: 52,
+      controlFreqHz: 1000,
+      jitterMs: 0.7,
+      simToRealDeltaPct: 1.1,
+      singularityDetJ: 0.1,
+      thermalCeilingC: 58,
+    },
+    sampleConfigSnippet: `# EU Machinery Regulation (EU) 2023/1230 Safety Envelope (eu_2023_1230_ce.yaml)
+robot_model: autonomous_ce_workcell_2027
+control_rate_hz: 1000
+max_force_n: 124.0
+max_tcp_velocity_ms: 0.44
+stopping_distance_mm: 68.0
+loop_jitter_ms: 0.88
+sim2real_error_pct: 1.5
+jacobian_det_min: 0.08
+actuator_thermal_limit_c: 62.0`,
+    clauses: [
+      {
+        clauseId: 'EU 2023/1230 Annex III §1.2.1',
+        title: 'AI Self-Evolving Safety Envelope & Deterministic Fallback Lock',
+        category: 'Control Determinism',
+        requirementSummary: 'Safety-related control with AI/ML behavior must be bounded by a deterministic hardware/Z3 supervisor ≥ 500 Hz with ≤ 1.2 ms jitter.',
+        limitDescription: 'Loop ≥ 500 Hz · Jitter ≤ 1.2 ms',
+        evaluate: (p) => {
+          if (p.controlFreqHz >= 500 && p.jitterMs <= 1.2) {
+            return {
+              status: 'PASS',
+              measuredText: `${p.controlFreqHz} Hz · ${p.jitterMs.toFixed(2)} ms`,
+              marginText: 'Deterministic AI-guard active',
+            };
+          }
+          return {
+            status: 'FAIL',
+            measuredText: `${p.controlFreqHz} Hz · ${p.jitterMs.toFixed(2)} ms`,
+            marginText: 'Annex III §1.2.1 deadline breach',
+            remediation: 'Isolate Z3 CBF safety supervisor from learned policy thread at ≥ 1000 Hz.',
+          };
+        },
+      },
+      {
+        clauseId: 'EU 2023/1230 Annex III §1.1.9',
+        title: 'Protection Against Corruption, Tampering & Fault Propagation',
+        category: 'Software & Risk',
+        requirementSummary: 'Firmware & safety parameter envelopes require signed integrity verification and ≤ 2.5% sim-to-real validation drift.',
+        limitDescription: 'Sim-to-Real ≤ 2.5% · Mitigated FMEA',
+        evaluate: (p, activeMit, totalMit) => {
+          if (p.simToRealDeltaPct <= 2.5 && activeMit === totalMit) {
+            return {
+              status: 'PASS',
+              measuredText: `${p.simToRealDeltaPct.toFixed(1)}% residual · ${activeMit}/${totalMit} controls`,
+              marginText: 'Signed integrity & risk verified',
+            };
+          }
+          return {
+            status: activeMit < totalMit ? 'FAIL' : 'CONDITIONAL',
+            measuredText: `${p.simToRealDeltaPct.toFixed(1)}% residual · ${activeMit}/${totalMit} controls`,
+            marginText: 'Unmitigated safety gap',
+            remediation: 'Enable all FMEA cybersecurity/corruption mitigations and keep dyno drift ≤ 2.5%.',
+          };
+        },
+      },
+      {
+        clauseId: 'EU 2023/1230 Annex III §1.3.7',
+        title: 'Human-Machinery Contact Force & Stopping Distance Cap',
+        category: 'Kinematics & Force',
+        requirementSummary: 'Mechanical hazard protection requires contact force ≤ 140 N and stopping distance ≤ 85 mm at ≤ 0.50 m/s.',
+        limitDescription: 'Force ≤ 140 N · Speed ≤ 0.50 m/s · Stop ≤ 85 mm',
+        evaluate: (p) => {
+          if (p.maxForceN <= 140 && p.maxVelocityMs <= 0.5 && p.stoppingDistanceMm <= 85) {
+            return {
+              status: 'PASS',
+              measuredText: `${p.maxForceN} N · ${p.maxVelocityMs.toFixed(2)} m/s · ${p.stoppingDistanceMm} mm`,
+              marginText: `+${(((140 - p.maxForceN) / 140) * 100).toFixed(1)}% force margin`,
+            };
+          }
+          return {
+            status: 'FAIL',
+            measuredText: `${p.maxForceN} N · ${p.maxVelocityMs.toFixed(2)} m/s · ${p.stoppingDistanceMm} mm`,
+            marginText: 'Annex III §1.3.7 threshold exceeded',
+            remediation: 'Clamp force ≤ 140 N, TCP speed ≤ 0.45 m/s, and verify dual-channel braking ≤ 85 mm.',
+          };
+        },
+      },
+      {
+        clauseId: 'EU 2023/1230 Annex IV §2',
+        title: 'Digital Technical Documentation & Kinematic Singularity Safeguard',
+        category: 'Kinematics & Force',
+        requirementSummary: 'Prevent unintended wrist/arm acceleration spikes via bounded Jacobian |Det(J)| ≥ 0.05.',
+        limitDescription: 'Min |Det(J)| ≥ 0.05',
+        evaluate: (p) => {
+          if (p.singularityDetJ >= 0.05) {
+            return {
+              status: 'PASS',
+              measuredText: `Det(J) = ${p.singularityDetJ.toFixed(3)}`,
+              marginText: 'Annex IV Technical File ready',
+            };
+          }
+          return {
+            status: 'FAIL',
+            measuredText: `Det(J) = ${p.singularityDetJ.toFixed(3)} (< 0.05)`,
+            marginText: 'Singularity spike risk',
+            remediation: 'Apply damped least-squares singularity guard with minimum |Det(J)| ≥ 0.05.',
+          };
+        },
+      },
+    ],
+    defaultHazards: [
+      {
+        id: 'HAZ-EU23-01',
+        hazardTitle: 'Self-Evolving ML Policy Generating Out-of-Distribution Velocity',
+        subsystem: 'AI Motion Planner vs. Deterministic Safety PLC',
+        potentialEffect: 'Uncommanded TCP speed or collision beyond CE operational envelope',
+        severity: 5,
+        occurrencePre: 4,
+        detectionPre: 3,
+        mitigationStrategy: 'Hardware-Isolated Z3 CBF Safety Filter + Deterministic Cat-1 Stop',
+        z3InvariantFormula: '∀t ≥ 0: v_cmd(t) := proj_safe(v_ai(t)) s.t. ||v_cmd|| ≤ 0.50 m/s',
+        mitigationEnabled: true,
+        occurrencePost: 1,
+        detectionPost: 1,
+      },
+      {
+        id: 'HAZ-EU23-02',
+        hazardTitle: 'OTA Parameter Corruption or Unauthorized Safety Limit Override',
+        subsystem: 'Control Configuration & Bootloader (§1.1.9)',
+        potentialEffect: 'Force or braking thresholds silently overwritten during software update',
+        severity: 4,
+        occurrencePre: 3,
+        detectionPre: 4,
+        mitigationStrategy: 'SHA-256 Signed Parameter Enclave + CI/CD Safety Gatekeeper Block',
+        z3InvariantFormula: 'verify_ed25519(config_yaml) == true ∧ F_max ≤ 140.0 N',
+        mitigationEnabled: true,
+        occurrencePost: 1,
+        detectionPost: 1,
+      },
+      {
+        id: 'HAZ-EU23-03',
+        hazardTitle: 'Loss of Protective Separation During Dynamic Human-Robot Handover',
+        subsystem: '3D Safety Vision + Force Torque Sensor',
+        potentialEffect: 'Transient torso/chest impact exceeding EU Annex III limits',
+        severity: 4,
+        occurrencePre: 3,
+        detectionPre: 3,
+        mitigationStrategy: 'ISO/TS 15066 Speed-Scaled Separation & Impedance Clamp',
+        z3InvariantFormula: 'd_human(t) < 0.8m ⟹ F_max ≤ 140 N ∧ v_tcp ≤ 0.25 m/s',
+        mitigationEnabled: true,
+        occurrencePost: 1,
+        detectionPost: 1,
+      },
+    ],
+    rtmRows: [
+      {
+        reqId: 'REQ-EU23-121',
+        clauseRef: 'EU 2023/1230 §1.2.1',
+        requirementText: 'Filter learned AI trajectory commands through deterministic 1 kHz CBF safety supervisor',
+        codeSymbol: 'ai_safety_shield::project_safe_twist()',
+        z3ProofFormula: 'assert(forall t, norm(v_safe(t)) <= 0.50 && F_ext(t) <= 140.0)',
+        physicsTestId: 'EU-AI-OOD-STRESS-5000',
+        measuredDelta: '0 unsafe commands passed',
+        sha256: '8f14e45fceea167a5a36dedd4bea25431234567890abcdef1234567890abcdef',
+      },
+      {
+        reqId: 'REQ-EU23-119',
+        clauseRef: 'EU 2023/1230 §1.1.9',
+        requirementText: 'Reject corrupted or unsigned safety configuration files at boot & PR merge',
+        codeSymbol: 'enclave_boot::verify_safety_manifest()',
+        z3ProofFormula: 'assert(sha256_valid && rpn_residual <= 15)',
+        physicsTestId: 'EU-CYBER-TAMPER-GATE',
+        measuredDelta: '100% tamper rejection',
+        sha256: 'c9f0f895fb98ab9159f51fd0297e236d1234567890abcdef1234567890abcdef',
       },
     ],
   },

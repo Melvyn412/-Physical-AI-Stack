@@ -1,22 +1,35 @@
 import React, { useState, useMemo, useRef } from 'react';
 import {
-  ShieldCheck, FileText, CheckCircle2, AlertTriangle, AlertOctagon,
-  Sliders, Upload, Sparkles, Scale, Link2, FileCheck, RefreshCw,
-  Stethoscope, Radio, Shield, Box, Zap, ArrowRight, Wrench
+  ShieldCheck, FileText, CheckCircle2, AlertOctagon,
+  Sliders, Upload, Scale, Link2, FileCheck,
+  Stethoscope, Radio, Shield, Box, Zap, ArrowRight, ArrowLeft, Wrench,
+  Activity, Cpu, FileSpreadsheet, Landmark
 } from 'lucide-react';
 import { ObjectiveScenario } from '../types';
-import { PRESET_SCENARIOS } from '../data/scenariosData';
 import { getStoredQuota, PLAN_DEFINITIONS } from '../utils/quotaManager';
 import {
   ComplianceStandardId,
   REGULATORY_FRAMEWORKS,
   RobotTelemetryParams,
   FmeaHazardItem,
-  parseConfigTextToParams
+  Iso13849Assessment,
+  Iso15066Assessment,
 } from '../data/regulatoryData';
+import {
+  parseRobotConfigFiles,
+  ParsedUrdfJoint,
+  SAMPLE_URDF_SNIPPET,
+} from '../utils/robotConfigParser';
+import {
+  parseTelemetryEvidenceLog,
+  TelemetryEvidenceSummary,
+  SAMPLE_DYNO_CSV,
+} from '../utils/telemetryLogParser';
 import { FmeaRiskMatrixPanel } from './compliance/FmeaRiskMatrixPanel';
 import { TraceabilityGatekeeperPanel } from './compliance/TraceabilityGatekeeperPanel';
 import { DossierDocumentBuilder } from './compliance/DossierDocumentBuilder';
+import { Iso13849CalculatorPanel } from './compliance/Iso13849CalculatorPanel';
+import { Iso15066BiomechanicsPanel } from './compliance/Iso15066BiomechanicsPanel';
 
 interface SafetyAuditExporterProps {
   currentScenario?: ObjectiveScenario;
@@ -25,7 +38,39 @@ interface SafetyAuditExporterProps {
   onQuickUpgrade?: (tier: any) => void;
 }
 
-type StudioSubTab = 'gap-analyzer' | 'fmea' | 'rtm-cicd' | 'dossier-export';
+type StudioSubTab = 'gap-analyzer' | 'functional-safety' | 'fmea' | 'rtm-cicd' | 'dossier-export';
+
+const WIZARD_STEPS: Array<{
+  stepNum: number;
+  title: string;
+  subtitle: string;
+  targetTab: StudioSubTab;
+}> = [
+  {
+    stepNum: 1,
+    title: 'Standard & Robot Ingestion',
+    subtitle: 'Pick regulation + drop URDF/YAML or telemetry log',
+    targetTab: 'gap-analyzer',
+  },
+  {
+    stepNum: 2,
+    title: 'ISO 13849-1 & Biomechanics',
+    subtitle: 'Compute PLd/PLe & ISO/TS 15066 PFL contact limits',
+    targetTab: 'functional-safety',
+  },
+  {
+    stepNum: 3,
+    title: 'ISO 14971 FMEA Hazard Matrix',
+    subtitle: 'Verify Z3 mitigations & residual RPN scores',
+    targetTab: 'fmea',
+  },
+  {
+    stepNum: 4,
+    title: 'CI Gatekeeper & Signed Dossier',
+    subtitle: 'Export Print/PDF, Markdown, JSON & CI YAML',
+    targetTab: 'dossier-export',
+  },
+];
 
 export const SafetyAuditExporter: React.FC<SafetyAuditExporterProps> = ({
   onOpenBarrier,
@@ -36,15 +81,28 @@ export const SafetyAuditExporter: React.FC<SafetyAuditExporterProps> = ({
   const [params, setParams] = useState<RobotTelemetryParams>(REGULATORY_FRAMEWORKS.ISO_10218.defaultParams);
   const [configText, setConfigText] = useState<string>(REGULATORY_FRAMEWORKS.ISO_10218.sampleConfigSnippet);
   const [ingestFeedback, setIngestFeedback] = useState<string | null>(null);
+  const [detectedRobotName, setDetectedRobotName] = useState<string | null>(null);
+  const [parsedJoints, setParsedJoints] = useState<ParsedUrdfJoint[]>([]);
+  const [isDraggingConfig, setIsDraggingConfig] = useState(false);
+
+  const [telemetryEvidence, setTelemetryEvidence] = useState<TelemetryEvidenceSummary | null>(null);
+  const [telemetryError, setTelemetryError] = useState<string | null>(null);
+  const [isDraggingTelemetry, setIsDraggingTelemetry] = useState(false);
+
+  const [iso13849, setIso13849] = useState<Iso13849Assessment | null>(null);
+  const [iso15066, setIso15066] = useState<Iso15066Assessment | null>(null);
+
   const [hazardsByStd, setHazardsByStd] = useState<Record<ComplianceStandardId, FmeaHazardItem[]>>({
     ISO_10218: REGULATORY_FRAMEWORKS.ISO_10218.defaultHazards,
     ISO_3691_4: REGULATORY_FRAMEWORKS.ISO_3691_4.defaultHazards,
     FDA_21CFR820: REGULATORY_FRAMEWORKS.FDA_21CFR820.defaultHazards,
     STANAG_4586: REGULATORY_FRAMEWORKS.STANAG_4586.defaultHazards,
+    EU_2023_1230: REGULATORY_FRAMEWORKS.EU_2023_1230.defaultHazards,
   });
   const [isAutoTuning, setIsAutoTuning] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const telemetryInputRef = useRef<HTMLInputElement>(null);
 
   const quota = getStoredQuota();
   const limits = PLAN_DEFINITIONS[quota.plan] || PLAN_DEFINITIONS.developer;
@@ -59,6 +117,8 @@ export const SafetyAuditExporter: React.FC<SafetyAuditExporterProps> = ({
     setParams(nextSpec.defaultParams);
     setConfigText(nextSpec.sampleConfigSnippet);
     setIngestFeedback(null);
+    setDetectedRobotName(null);
+    setParsedJoints([]);
   };
 
   // Evaluate every regulatory clause live against current parameters & active FMEA mitigations
@@ -83,36 +143,95 @@ export const SafetyAuditExporter: React.FC<SafetyAuditExporterProps> = ({
 
   // Compute holistic Audit Readiness Score (0-100%)
   const readinessScore = useMemo(() => {
-    const totalChecks = clauseResults.length + hazards.length;
+    const totalChecks = clauseResults.length + hazards.length + (iso13849 ? 1 : 0);
     if (totalChecks === 0) return 100;
     const clausePoints = clauseResults.reduce(
       (sum, c) => sum + (c.status === 'PASS' ? 1 : c.status === 'CONDITIONAL' ? 0.5 : 0),
       0
     );
     const hazardPoints = hazards.filter((h) => h.mitigationEnabled).length;
-    return Math.round(((clausePoints + hazardPoints) / totalChecks) * 100);
-  }, [clauseResults, hazards]);
+    const plPoints = iso13849 ? (iso13849.compliant ? 1 : 0) : 0;
+    return Math.round(((clausePoints + hazardPoints + plPoints) / totalChecks) * 100);
+  }, [clauseResults, hazards, iso13849]);
 
-  const handleParseConfigText = (raw: string) => {
+  const activeWizardStep = useMemo(() => {
+    if (activeSubTab === 'gap-analyzer') return 1;
+    if (activeSubTab === 'functional-safety') return 2;
+    if (activeSubTab === 'fmea') return 3;
+    return 4;
+  }, [activeSubTab]);
+
+  const handleParseConfigText = (raw: string, filename = 'inline_config.yaml') => {
     setConfigText(raw);
-    const { parsed, matchedKeys } = parseConfigTextToParams(raw, params);
-    setParams(parsed);
-    if (matchedKeys.length > 0) {
-      setIngestFeedback(`Parsed ${matchedKeys.length} safety parameters (${matchedKeys.join(', ')})`);
+    const result = parseRobotConfigFiles([{ name: filename, content: raw }], params);
+    setParams(result.parsedParams);
+    if (result.robotName) setDetectedRobotName(result.robotName);
+    setParsedJoints(result.joints);
+
+    if (result.matchedKeys.length > 0 || result.joints.length > 0) {
+      const noteText = result.notes.length > 0 ? ` — ${result.notes[0]}` : '';
+      setIngestFeedback(
+        `Parsed ${result.matchedKeys.length} parameter(s) (${result.matchedKeys.join(', ')})${noteText}`
+      );
     } else {
-      setIngestFeedback('No recognized YAML/URDF safety keys found. Use sliders or standard keys.');
+      setIngestFeedback('No recognized URDF/Xacro or ROS 2 YAML safety keys found. Use sliders or standard keys.');
     }
   };
 
-  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+  const handleMultiConfigFiles = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    const files: Array<{ name: string; content: string }> = [];
+    for (let i = 0; i < Math.min(fileList.length, 6); i++) {
+      const f = fileList[i];
+      const text = await f.text();
+      files.push({ name: f.name, content: text });
+    }
+    if (files.length === 0) return;
+    setConfigText(files[0].content.slice(0, 12000));
+    const result = parseRobotConfigFiles(files, params);
+    setParams(result.parsedParams);
+    if (result.robotName) setDetectedRobotName(result.robotName);
+    setParsedJoints(result.joints);
+    setIngestFeedback(
+      `Ingested ${files.length} file(s) [${result.formatDetected}]: ${
+        result.matchedKeys.length > 0 ? result.matchedKeys.join(', ') : 'parsed structure'
+      }${result.totalMassKg ? ` · Total inertial mass ${result.totalMassKg} kg` : ''}`
+    );
+  };
+
+  const handleTelemetryFile = async (file: File | null) => {
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      const text = typeof reader.result === 'string' ? reader.result : '';
-      handleParseConfigText(text);
-    };
-    reader.readAsText(file);
+    const text = await file.text();
+    const { summary, error } = parseTelemetryEvidenceLog(file.name, text, params);
+    if (error || !summary) {
+      setTelemetryError(error || 'Failed to parse telemetry file.');
+      return;
+    }
+    setTelemetryError(null);
+    setTelemetryEvidence(summary);
+  };
+
+  const handleLoadSampleTelemetry = () => {
+    const { summary } = parseTelemetryEvidenceLog('dyno_bench_p99_trace.csv', SAMPLE_DYNO_CSV, params);
+    if (summary) {
+      setTelemetryError(null);
+      setTelemetryEvidence(summary);
+    }
+  };
+
+  const handleBindTelemetryToAudit = () => {
+    if (!telemetryEvidence) return;
+    setParams((prev) => ({
+      ...prev,
+      maxForceN: telemetryEvidence.p99ForceN,
+      maxVelocityMs: telemetryEvidence.maxVelocityMs,
+      stoppingDistanceMm: telemetryEvidence.p99StoppingMm,
+      jitterMs: telemetryEvidence.p99JitterMs,
+      thermalCeilingC: telemetryEvidence.maxTempC,
+    }));
+    setIngestFeedback(
+      `Bound measured p99 telemetry from ${telemetryEvidence.fileName} into active Gap Analyzer & Dossier SHA.`
+    );
   };
 
   const handleInjectStressFault = () => {
@@ -137,7 +256,7 @@ export const SafetyAuditExporter: React.FC<SafetyAuditExporterProps> = ({
       }));
       setIsAutoTuning(false);
       setIngestFeedback('Z3 CBF Optimizer enforced mathematically proven compliant bounds across all clauses.');
-    }, 400);
+    }, 350);
   };
 
   const handleToggleHazardMitigation = (hazardId: string) => {
@@ -178,26 +297,55 @@ export const SafetyAuditExporter: React.FC<SafetyAuditExporterProps> = ({
     }
   };
 
+  // Render inline SVG force sparkline for telemetry evidence
+  const renderTelemetrySparkline = (ev: TelemetryEvidenceSummary) => {
+    const pts = ev.tracePreview;
+    if (pts.length < 2) return null;
+    const minF = Math.min(...pts.map((p) => p.forceN));
+    const maxF = Math.max(...pts.map((p) => p.forceN), minF + 1);
+    const width = 260;
+    const height = 44;
+    const polyPoints = pts
+      .map((p, i) => {
+        const x = (i / (pts.length - 1)) * width;
+        const y = height - ((p.forceN - minF) / (maxF - minF)) * (height - 8) - 4;
+        return `${x.toFixed(1)},${y.toFixed(1)}`;
+      })
+      .join(' ');
+
+    return (
+      <svg viewBox={`0 0 ${width} ${height}`} className="w-full h-11 overflow-visible">
+        <polyline
+          fill="none"
+          stroke="#10b981"
+          strokeWidth="2"
+          strokeLinejoin="round"
+          strokeLinecap="round"
+          points={polyPoints}
+        />
+      </svg>
+    );
+  };
+
   return (
     <div className="space-y-6 font-mono pb-16">
-      {/* Top Engine Header & Live Readiness Scoreboard */}
-      <div className="bg-slate-900/90 border border-slate-800 rounded-3xl p-6 space-y-5 shadow-2xl">
+      {/* Top Engine Header & Live Readiness Scoreboard (hidden when printing PDF) */}
+      <div className="bg-slate-900/90 border border-slate-800 rounded-3xl p-6 space-y-5 shadow-2xl no-print">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
           <div className="space-y-1.5">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-500/10 text-emerald-300 border border-emerald-500/30 text-xs font-semibold">
-                <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
+              <span className="text-emerald-400 font-semibold flex items-center gap-1.5">
+                <ShieldCheck className="w-4 h-4 shrink-0" />
                 <span>Automated Regulatory & Safety Dossier Engine</span>
               </span>
-              <span className="text-[11px] text-slate-400">
-                {framework.notifiedBodies}
-              </span>
+              <span aria-hidden="true">·</span>
+              <span>{framework.notifiedBodies}</span>
             </div>
             <h2 className="text-xl sm:text-2xl font-extrabold text-white tracking-tight">
               {framework.fullName}
             </h2>
             <p className="text-xs text-slate-400 font-sans max-w-3xl">
-              Ingest ROS 2 / URDF safety parameters, run live clause-by-clause gap analysis, calibrate ISO 14971 FMEA risk matrices, enforce CI/CD Git gates, and export auditor-ready Design History Files.
+              Follow the 4-step Dossier Wizard: drop URDF/ROS 2 configs & telemetry logs, verify ISO 13849-1 Performance Level & ISO/TS 15066 biomechanics, lock ISO 14971 FMEA mitigations, and export an audit-ready PDF/Markdown/JSON binder.
             </p>
           </div>
 
@@ -206,27 +354,65 @@ export const SafetyAuditExporter: React.FC<SafetyAuditExporterProps> = ({
               <button
                 onClick={handleAutoTuneZ3}
                 disabled={isAutoTuning}
-                className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs transition cursor-pointer shadow-lg shadow-amber-500/20"
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs transition cursor-pointer shadow-lg shadow-amber-500/20 whitespace-nowrap shrink-0"
               >
                 <Wrench className={`w-3.5 h-3.5 ${isAutoTuning ? 'animate-spin' : ''}`} />
-                <span>{isAutoTuning ? 'Solving Z3 Bounds...' : 'Auto-Synthesize Compliant Bounds'}</span>
+                <span>{isAutoTuning ? 'Solving Z3 Bounds...' : 'Auto-Fix Failing Clauses'}</span>
               </button>
             )}
 
             <button
               onClick={() => setActiveSubTab('dossier-export')}
-              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-gradient-to-r from-emerald-500 via-cyan-500 to-indigo-600 hover:from-emerald-400 hover:to-indigo-500 text-slate-950 font-black text-xs transition shadow-lg shadow-cyan-500/20 cursor-pointer"
+              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-gradient-to-r from-emerald-500 via-cyan-500 to-indigo-600 hover:from-emerald-400 hover:to-indigo-500 text-slate-950 font-black text-xs transition shadow-lg shadow-cyan-500/20 cursor-pointer whitespace-nowrap shrink-0"
             >
               <FileCheck className="w-4 h-4" />
-              <span>Compile & Export Dossier</span>
+              <span>Export Dossier</span>
             </button>
           </div>
         </div>
 
-        {/* 4 Regulatory Vertical Selector Cards */}
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+        {/* 5-Minute Guided Dossier Wizard Bar */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 pt-1">
+          {WIZARD_STEPS.map((ws) => {
+            const isActive = activeWizardStep === ws.stepNum;
+            const isCompleted = activeWizardStep > ws.stepNum;
+            return (
+              <button
+                key={ws.stepNum}
+                onClick={() => setActiveSubTab(ws.targetTab)}
+                className={`p-3 rounded-xl border text-left transition cursor-pointer flex items-start gap-2.5 ${
+                  isActive
+                    ? 'bg-cyan-500/15 border-cyan-500 text-white'
+                    : isCompleted
+                    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200 hover:border-emerald-400'
+                    : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white hover:border-slate-700'
+                }`}
+              >
+                <span
+                  className={`w-6 h-6 rounded-lg text-[11px] font-black flex items-center justify-center shrink-0 tabular-nums ${
+                    isActive
+                      ? 'bg-cyan-500 text-slate-950'
+                      : isCompleted
+                      ? 'bg-emerald-500 text-slate-950'
+                      : 'bg-slate-900 text-slate-400 border border-slate-700'
+                  }`}
+                >
+                  {isCompleted ? '✓' : ws.stepNum}
+                </span>
+                <div className="min-w-0">
+                  <div className="text-xs font-bold truncate">{ws.title}</div>
+                  <div className="text-[10px] text-slate-400 font-sans truncate">{ws.subtitle}</div>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* 5 Regulatory Vertical Selector Cards (Includes EU 2023/1230) */}
+        <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-2.5">
           {[
             { id: 'ISO_10218' as const, label: 'ISO 10218 & TS 15066', sub: 'Collaborative & Industrial Cobots', icon: Box },
+            { id: 'EU_2023_1230' as const, label: 'EU Machinery 2023/1230', sub: '2027 CE Mandate · AI Safety', icon: Landmark },
             { id: 'ISO_3691_4' as const, label: 'ISO 3691-4 & R15.08', sub: 'Autonomous Mobile Robots (AMR)', icon: Radio },
             { id: 'FDA_21CFR820' as const, label: 'FDA 21 CFR 820 / 13485', sub: 'Surgical Robotics & IEC 62304', icon: Stethoscope },
             { id: 'STANAG_4586' as const, label: 'STANAG 4586 & MIL-810H', sub: 'Defense Autonomy & SCIF Pack', icon: Shield },
@@ -237,7 +423,7 @@ export const SafetyAuditExporter: React.FC<SafetyAuditExporterProps> = ({
               <button
                 key={item.id}
                 onClick={() => handleSelectStandard(item.id)}
-                className={`p-3.5 rounded-2xl border text-left transition cursor-pointer flex items-start gap-3 ${
+                className={`p-3 rounded-2xl border text-left transition cursor-pointer flex items-start gap-2.5 ${
                   active
                     ? 'bg-cyan-500/15 border-cyan-500 text-white shadow-lg shadow-cyan-500/10'
                     : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white hover:bg-slate-900'
@@ -253,8 +439,8 @@ export const SafetyAuditExporter: React.FC<SafetyAuditExporterProps> = ({
           })}
         </div>
 
-        {/* Live Telemetry Strip: Readiness Score, Clauses, FMEA, Z3 Verdict */}
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 pt-1">
+        {/* Live Telemetry Strip */}
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 pt-1 tabular-nums">
           <div className="p-3.5 rounded-2xl bg-slate-950 border border-slate-800 flex items-center justify-between">
             <div>
               <span className="text-[10px] uppercase text-slate-500 block">Audit Readiness</span>
@@ -279,22 +465,23 @@ export const SafetyAuditExporter: React.FC<SafetyAuditExporterProps> = ({
                 <span className="text-[10px] text-amber-400 block">{conditionalClausesCount} conditional</span>
               )}
             </div>
-            {failingClausesCount > 0 ? (
-              <span className="px-2 py-0.5 rounded bg-rose-500/15 text-rose-400 text-[10px] font-bold border border-rose-500/30">
-                {failingClausesCount} FAIL
-              </span>
-            ) : (
-              <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-400 text-[10px] font-bold border border-emerald-500/30">
-                CLEAR
-              </span>
-            )}
+            <span
+              className={`px-2 py-0.5 rounded text-[10px] font-bold border ${
+                failingClausesCount > 0
+                  ? 'bg-rose-500/15 text-rose-400 border-rose-500/30'
+                  : 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
+              }`}
+            >
+              {failingClausesCount > 0 ? `${failingClausesCount} FAIL` : 'CLEAR'}
+            </span>
           </div>
 
           <div className="p-3.5 rounded-2xl bg-slate-950 border border-slate-800 flex items-center justify-between">
             <div>
-              <span className="text-[10px] uppercase text-slate-500 block">ISO 14971 FMEA</span>
+              <span className="text-[10px] uppercase text-slate-500 block">ISO 13849-1 / FMEA</span>
               <span className="text-sm font-bold text-white">
-                {hazards.length - unmitigatedHazardsCount}/{hazards.length} Mitigated
+                {iso13849 ? `PL${iso13849.achievedPl} · ` : ''}
+                {hazards.length - unmitigatedHazardsCount}/{hazards.length} FMEA
               </span>
             </div>
             <Scale className={`w-5 h-5 ${unmitigatedHazardsCount === 0 ? 'text-emerald-400' : 'text-rose-400'}`} />
@@ -310,7 +497,7 @@ export const SafetyAuditExporter: React.FC<SafetyAuditExporterProps> = ({
             {!isEnterpriseUnlocked && onQuickUpgrade ? (
               <button
                 onClick={() => onQuickUpgrade('enterprise')}
-                className="px-2 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40 text-[10px] font-bold cursor-pointer"
+                className="px-2 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40 text-[10px] font-bold cursor-pointer whitespace-nowrap shrink-0"
               >
                 <Zap className="w-3 h-3 inline mr-1" />
                 Pro Seal
@@ -322,13 +509,14 @@ export const SafetyAuditExporter: React.FC<SafetyAuditExporterProps> = ({
         </div>
       </div>
 
-      {/* Workbench Navigation Tabs */}
-      <div className="flex items-center gap-2 border-b border-slate-800 pb-3 overflow-x-auto no-scrollbar">
+      {/* Workbench Sub-Navigation Tabs */}
+      <div className="flex items-center gap-2 border-b border-slate-800 pb-3 overflow-x-auto no-scrollbar no-print">
         {[
-          { id: 'gap-analyzer' as const, label: '1. Code Ingestion & Clause Gap Analyzer', icon: Sliders },
-          { id: 'fmea' as const, label: '2. ISO 14971 FMEA Risk Matrix', icon: Scale },
-          { id: 'rtm-cicd' as const, label: '3. Bi-Directional RTM & CI/CD Gatekeeper', icon: Link2 },
-          { id: 'dossier-export' as const, label: '4. Official Dossier Binder & Export', icon: FileText },
+          { id: 'gap-analyzer' as const, label: '1. URDF / Telemetry Ingestion & Clauses', icon: Sliders },
+          { id: 'functional-safety' as const, label: '2. ISO 13849-1 (PLd/PLe) & TS 15066', icon: Cpu },
+          { id: 'fmea' as const, label: '3. ISO 14971 FMEA Matrix', icon: Scale },
+          { id: 'rtm-cicd' as const, label: '4. RTM & CI/CD Git Gatekeeper', icon: Link2 },
+          { id: 'dossier-export' as const, label: '5. Official PDF/MD/JSON Dossier', icon: FileText },
         ].map((tab) => {
           const Icon = tab.icon;
           const active = activeSubTab === tab.id;
@@ -336,7 +524,7 @@ export const SafetyAuditExporter: React.FC<SafetyAuditExporterProps> = ({
             <button
               key={tab.id}
               onClick={() => setActiveSubTab(tab.id)}
-              className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs transition whitespace-nowrap cursor-pointer ${
+              className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs transition whitespace-nowrap shrink-0 cursor-pointer ${
                 active
                   ? 'bg-cyan-500 text-slate-950 font-extrabold shadow-md shadow-cyan-500/20'
                   : 'bg-slate-900/70 text-slate-300 hover:text-white hover:bg-slate-800 border border-slate-800'
@@ -349,40 +537,84 @@ export const SafetyAuditExporter: React.FC<SafetyAuditExporterProps> = ({
         })}
       </div>
 
-      {/* TAB 1: CODE INGESTION, TELEMETRY TUNER & CLAUSE GAP ANALYZER */}
+      {/* TAB 1: CODE & TELEMETRY INGESTION + CLAUSE GAP ANALYZER */}
       {activeSubTab === 'gap-analyzer' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          {/* Left Column: URDF/YAML Config Ingestion & Live Parameter Sliders */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 no-print">
+          {/* Left Column: URDF/YAML Config Dropzone + Real Telemetry CSV/JSON + Sliders */}
           <div className="lg:col-span-5 space-y-5">
-            {/* Config Ingestion Box */}
-            <div className="p-5 rounded-2xl bg-slate-900 border border-slate-800 space-y-3">
-              <div className="flex items-center justify-between">
+            {/* Multi-File URDF/Xacro/YAML Ingestion Box */}
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                setIsDraggingConfig(true);
+              }}
+              onDragLeave={() => setIsDraggingConfig(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setIsDraggingConfig(false);
+                void handleMultiConfigFiles(e.dataTransfer.files);
+              }}
+              className={`p-5 rounded-2xl border space-y-3 transition ${
+                isDraggingConfig
+                  ? 'bg-cyan-950/30 border-cyan-400'
+                  : 'bg-slate-900 border-slate-800'
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-xs font-bold text-white uppercase flex items-center gap-2">
                   <Upload className="w-4 h-4 text-cyan-400" />
-                  <span>Ingest ROS 2 YAML / URDF Safety Envelope</span>
+                  <span>URDF / Xacro & ROS 2 YAML Parser</span>
                 </h3>
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  accept=".yaml,.yml,.urdf,.json,.txt"
-                  onChange={handleFileUpload}
-                  className="hidden"
-                />
-                <button
-                  onClick={() => fileInputRef.current?.click()}
-                  className="px-3 py-1 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-700 text-cyan-300 text-[11px] font-bold cursor-pointer"
-                >
-                  Upload File
-                </button>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    onClick={() => handleParseConfigText(SAMPLE_URDF_SNIPPET, 'ur10e_cell.urdf')}
+                    className="px-2.5 py-1 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-700 text-slate-300 text-[10px] font-bold cursor-pointer whitespace-nowrap"
+                  >
+                    Load Sample URDF
+                  </button>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    multiple
+                    accept=".yaml,.yml,.urdf,.xacro,.xml,.json,.txt"
+                    onChange={(e) => void handleMultiConfigFiles(e.target.files)}
+                    className="hidden"
+                  />
+                  <button
+                    onClick={() => fileInputRef.current?.click()}
+                    className="px-3 py-1 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 text-cyan-300 text-[11px] font-bold cursor-pointer whitespace-nowrap"
+                  >
+                    Drop / Upload
+                  </button>
+                </div>
               </div>
 
               <textarea
-                rows={5}
+                rows={4}
                 value={configText}
                 onChange={(e) => handleParseConfigText(e.target.value)}
                 className="w-full p-3 rounded-xl bg-slate-950 border border-slate-800 text-[11px] text-cyan-200 font-mono focus:outline-none focus:border-cyan-500"
-                placeholder="Paste ROS 2 YAML or URDF parameters..."
+                placeholder="Paste or drop .urdf, .xacro, ros2_control.yaml, or .json files..."
               />
+
+              {parsedJoints.length > 0 && (
+                <div className="p-2.5 rounded-xl bg-slate-950 border border-slate-800 text-[11px] space-y-1">
+                  <div className="flex justify-between text-slate-400">
+                    <span>Extracted URDF Joints ({parsedJoints.length})</span>
+                    {detectedRobotName && <span className="text-cyan-300 font-bold">{detectedRobotName}</span>}
+                  </div>
+                  <div className="grid grid-cols-1 gap-1 max-h-24 overflow-y-auto tabular-nums">
+                    {parsedJoints.slice(0, 5).map((j) => (
+                      <div key={j.name} className="flex justify-between text-slate-300">
+                        <span className="truncate">{j.name}</span>
+                        <span className="text-emerald-400 shrink-0">
+                          {j.effortLimitNm ?? '—'} Nm · {j.velocityLimitRadS ?? '—'} rad/s
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {ingestFeedback && (
                 <div className="p-2.5 rounded-xl bg-cyan-500/10 border border-cyan-500/30 text-[11px] text-cyan-300 font-sans">
@@ -395,7 +627,7 @@ export const SafetyAuditExporter: React.FC<SafetyAuditExporterProps> = ({
                   onClick={handleInjectStressFault}
                   className="flex-1 py-2 px-3 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 text-[11px] font-bold cursor-pointer"
                 >
-                  Simulate Unsafe Edge-Case Fault
+                  Simulate Unsafe Fault
                 </button>
                 <button
                   onClick={handleAutoTuneZ3}
@@ -404,6 +636,98 @@ export const SafetyAuditExporter: React.FC<SafetyAuditExporterProps> = ({
                   Z3 Auto-Tune Compliance
                 </button>
               </div>
+            </div>
+
+            {/* Real Telemetry Log CSV/JSON Evidence Ingestion */}
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                setIsDraggingTelemetry(true);
+              }}
+              onDragLeave={() => setIsDraggingTelemetry(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setIsDraggingTelemetry(false);
+                void handleTelemetryFile(e.dataTransfer.files?.[0] || null);
+              }}
+              className={`p-5 rounded-2xl border space-y-3 transition ${
+                isDraggingTelemetry
+                  ? 'bg-emerald-950/30 border-emerald-400'
+                  : 'bg-slate-900 border-slate-800'
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-xs font-bold text-white uppercase flex items-center gap-2">
+                  <FileSpreadsheet className="w-4 h-4 text-emerald-400" />
+                  <span>Hardware / Sim Telemetry Evidence Log</span>
+                </h3>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    onClick={handleLoadSampleTelemetry}
+                    className="px-2.5 py-1 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-700 text-slate-300 text-[10px] font-bold cursor-pointer whitespace-nowrap"
+                  >
+                    Sample Dyno CSV
+                  </button>
+                  <input
+                    ref={telemetryInputRef}
+                    type="file"
+                    accept=".csv,.json"
+                    onChange={(e) => void handleTelemetryFile(e.target.files?.[0] || null)}
+                    className="hidden"
+                  />
+                  <button
+                    onClick={() => telemetryInputRef.current?.click()}
+                    className="px-3 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 text-[11px] font-bold cursor-pointer whitespace-nowrap"
+                  >
+                    Upload CSV/JSON
+                  </button>
+                </div>
+              </div>
+
+              {telemetryError && (
+                <div className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-[11px] text-rose-300 font-sans">
+                  {telemetryError}
+                </div>
+              )}
+
+              {telemetryEvidence ? (
+                <div className="space-y-3 p-3.5 rounded-xl bg-slate-950 border border-slate-800 text-[11px]">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-white truncate">{telemetryEvidence.fileName}</span>
+                    <span className="text-emerald-400 tabular-nums shrink-0">
+                      {telemetryEvidence.sampleCount} samples · {telemetryEvidence.durationSec}s
+                    </span>
+                  </div>
+
+                  {renderTelemetrySparkline(telemetryEvidence)}
+
+                  <div className="grid grid-cols-3 gap-2 tabular-nums">
+                    <div>
+                      <span className="text-[10px] text-slate-500 block">Force p99</span>
+                      <span className="text-white font-bold">{telemetryEvidence.p99ForceN} N</span>
+                    </div>
+                    <div>
+                      <span className="text-[10px] text-slate-500 block">Stop p99</span>
+                      <span className="text-white font-bold">{telemetryEvidence.p99StoppingMm} mm</span>
+                    </div>
+                    <div>
+                      <span className="text-[10px] text-slate-500 block">Max Speed</span>
+                      <span className="text-white font-bold">{telemetryEvidence.maxVelocityMs} m/s</span>
+                    </div>
+                  </div>
+
+                  <button
+                    onClick={handleBindTelemetryToAudit}
+                    className="w-full py-2 px-3 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-[11px] cursor-pointer transition"
+                  >
+                    Bind Measured p99 Metrics to Audit & SHA Seal
+                  </button>
+                </div>
+              ) : (
+                <p className="text-[11px] text-slate-400 font-sans">
+                  Drop a rosbag/Foxglove CSV or JSON trace containing <code>force_n</code>, <code>velocity_ms</code>, <code>stopping_distance_mm</code>, or <code>jitter_ms</code> to bind real hardware proof into your Dossier.
+                </p>
+              )}
             </div>
 
             {/* Interactive Physical Telemetry Sliders */}
@@ -416,7 +740,7 @@ export const SafetyAuditExporter: React.FC<SafetyAuditExporterProps> = ({
                 <span className="text-[10px] text-slate-400">Real-Time Clause Eval</span>
               </div>
 
-              <div className="space-y-3 text-xs">
+              <div className="space-y-3 text-xs tabular-nums">
                 <div>
                   <div className="flex justify-between text-[11px] mb-1">
                     <span className="text-slate-400">Max Peak Contact / Actuator Force</span>
@@ -511,14 +835,14 @@ export const SafetyAuditExporter: React.FC<SafetyAuditExporterProps> = ({
                   <span>Clause-by-Clause Notified Body Gap Analyzer</span>
                 </h3>
                 <p className="text-xs text-slate-400 font-sans mt-0.5">
-                  Every statutory clause updates live as you modify ROS 2 parameters or hardware envelopes.
+                  Every statutory clause updates live as you upload URDF/YAML configs, bind telemetry, or adjust envelopes.
                 </p>
               </div>
               <button
-                onClick={() => setActiveSubTab('fmea')}
-                className="inline-flex items-center gap-1 text-xs text-cyan-400 hover:underline cursor-pointer shrink-0"
+                onClick={() => setActiveSubTab('functional-safety')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-500/15 border border-cyan-500/30 text-xs font-bold text-cyan-300 hover:bg-cyan-500/25 cursor-pointer shrink-0"
               >
-                <span>Next: ISO 14971 FMEA</span>
+                <span>Step 2: PLd/PLe & Biomechanics</span>
                 <ArrowRight className="w-3.5 h-3.5" />
               </button>
             </div>
@@ -544,11 +868,10 @@ export const SafetyAuditExporter: React.FC<SafetyAuditExporterProps> = ({
                     }`}
                   >
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-cyan-300 text-[10px] font-bold">
-                          {clause.clauseId}
-                        </span>
-                        <span className="text-[10px] text-slate-500 uppercase">{clause.category}</span>
+                      <div className="flex items-center gap-2 text-[11px]">
+                        <span className="font-bold text-cyan-300">{clause.clauseId}</span>
+                        <span className="text-slate-600">·</span>
+                        <span className="text-slate-400 uppercase">{clause.category}</span>
                       </div>
                       <span className={`px-2.5 py-0.5 rounded-md border text-[10px] font-bold self-start sm:self-auto ${badgeClass}`}>
                         {clause.status}
@@ -558,7 +881,7 @@ export const SafetyAuditExporter: React.FC<SafetyAuditExporterProps> = ({
                     <div className="text-sm font-bold text-white">{clause.title}</div>
                     <p className="text-xs text-slate-400 font-sans">{clause.requirementSummary}</p>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1 text-[11px]">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1 text-[11px] tabular-nums">
                       <div className="p-2 rounded-lg bg-slate-900 border border-slate-800">
                         <span className="text-[9px] text-slate-500 uppercase block">Statutory Limit</span>
                         <span className="text-slate-200 font-bold">{clause.limitDescription}</span>
@@ -591,27 +914,104 @@ export const SafetyAuditExporter: React.FC<SafetyAuditExporterProps> = ({
         </div>
       )}
 
-      {/* TAB 2: ISO 14971 FMEA RISK MATRIX */}
+      {/* TAB 2: ISO 13849-1 PERFORMANCE LEVEL & ISO/TS 15066 BIOMECHANICS */}
+      {activeSubTab === 'functional-safety' && (
+        <div className="space-y-6 no-print">
+          <Iso13849CalculatorPanel onAssessmentChange={setIso13849} />
+          <Iso15066BiomechanicsPanel
+            currentForceN={params.maxForceN}
+            currentVelocityMs={params.maxVelocityMs}
+            onAssessmentChange={setIso15066}
+            onApplySafeEnvelope={(safeForceN, safeVelocityMs) => {
+              setParams((prev) => ({
+                ...prev,
+                maxForceN: safeForceN,
+                maxVelocityMs: safeVelocityMs,
+              }));
+              setIngestFeedback(
+                `Bound ISO/TS 15066 PFL safe envelope (${safeForceN} N, ${safeVelocityMs.toFixed(2)} m/s) to Dossier.`
+              );
+            }}
+          />
+
+          <div className="flex justify-between pt-2">
+            <button
+              onClick={() => setActiveSubTab('gap-analyzer')}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-slate-900 border border-slate-800 text-xs text-slate-300 hover:text-white cursor-pointer"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>Back to Ingestion & Clauses</span>
+            </button>
+            <button
+              onClick={() => setActiveSubTab('fmea')}
+              className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-xl bg-cyan-500 text-slate-950 font-black text-xs hover:bg-cyan-400 cursor-pointer"
+            >
+              <span>Step 3: Review ISO 14971 FMEA</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 3: ISO 14971 FMEA RISK MATRIX */}
       {activeSubTab === 'fmea' && (
-        <FmeaRiskMatrixPanel
-          hazards={hazards}
-          onToggleMitigation={handleToggleHazardMitigation}
-          onAddHazard={handleAddHazard}
-          onRemoveHazard={handleRemoveHazard}
-        />
+        <div className="space-y-4 no-print">
+          <FmeaRiskMatrixPanel
+            hazards={hazards}
+            onToggleMitigation={handleToggleHazardMitigation}
+            onAddHazard={handleAddHazard}
+            onRemoveHazard={handleRemoveHazard}
+          />
+          <div className="flex justify-between pt-2">
+            <button
+              onClick={() => setActiveSubTab('functional-safety')}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-slate-900 border border-slate-800 text-xs text-slate-300 hover:text-white cursor-pointer"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>Back to Functional Safety</span>
+            </button>
+            <button
+              onClick={() => setActiveSubTab('rtm-cicd')}
+              className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-xl bg-cyan-500 text-slate-950 font-black text-xs hover:bg-cyan-400 cursor-pointer"
+            >
+              <span>Step 4: CI/CD Gate & Export Dossier</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
       )}
 
-      {/* TAB 3: BI-DIRECTIONAL RTM & CI/CD GIT GATEKEEPER */}
+      {/* TAB 4: BI-DIRECTIONAL RTM & CI/CD GIT GATEKEEPER */}
       {activeSubTab === 'rtm-cicd' && (
-        <TraceabilityGatekeeperPanel
-          standardId={standardId}
-          standardShortName={framework.shortName}
-          rtmRows={framework.rtmRows}
-          failingClausesCount={failingClausesCount}
-        />
+        <div className="space-y-4 no-print">
+          <TraceabilityGatekeeperPanel
+            standardId={standardId}
+            standardShortName={framework.shortName}
+            rtmRows={framework.rtmRows}
+            failingClausesCount={failingClausesCount}
+            iso13849={iso13849}
+            telemetryDigest={telemetryEvidence?.evidenceSha256 || null}
+          />
+          <div className="flex justify-between pt-2">
+            <button
+              onClick={() => setActiveSubTab('fmea')}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-slate-900 border border-slate-800 text-xs text-slate-300 hover:text-white cursor-pointer"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>Back to FMEA Matrix</span>
+            </button>
+            <button
+              onClick={() => setActiveSubTab('dossier-export')}
+              className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-xl bg-emerald-500 text-slate-950 font-black text-xs hover:bg-emerald-400 cursor-pointer"
+            >
+              <span>Compile & Print Official Dossier</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
       )}
 
-      {/* TAB 4: OFFICIAL MULTI-FORMAT DOSSIER BUILDER */}
+      {/* TAB 5: OFFICIAL MULTI-FORMAT & PRINT/PDF DOSSIER BUILDER */}
       {activeSubTab === 'dossier-export' && (
         <DossierDocumentBuilder
           framework={framework}
@@ -620,6 +1020,10 @@ export const SafetyAuditExporter: React.FC<SafetyAuditExporterProps> = ({
           hazards={hazards}
           readinessScore={readinessScore}
           isEnterpriseUnlocked={isEnterpriseUnlocked}
+          detectedRobotName={detectedRobotName}
+          iso13849={iso13849}
+          iso15066={iso15066}
+          telemetryEvidence={telemetryEvidence}
           onRequestEnterpriseUnlock={handleRequestUnlock}
         />
       )}

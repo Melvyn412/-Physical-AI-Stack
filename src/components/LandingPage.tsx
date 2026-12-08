@@ -22,7 +22,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
   onOpenTour
 }) => {
   // Interactive Live Regulatory Audit Widget State
-  const [selectedStandard, setSelectedStandard] = useState<'fda-surgical' | 'iso-amr' | 'stanag-defense' | 'iso-cobot'>('fda-surgical');
+  const [selectedStandard, setSelectedStandard] = useState<'fda-surgical' | 'iso-amr' | 'stanag-defense' | 'iso-cobot' | 'eu-machinery'>('fda-surgical');
   const [isVerifying, setIsVerifying] = useState<boolean>(false);
   const [verificationProgress, setVerificationProgress] = useState<number>(100);
   const [verificationDone, setVerificationDone] = useState<boolean>(true);
@@ -90,6 +90,21 @@ export const LandingPage: React.FC<LandingPageProps> = ({
         'Safe torque off (STO) and safe limited speed (SLS) validated at 1000 Hz hardware loop'
       ],
       sampleFilename: 'AIGENESIS_ISO10218_Cobot_Safety_Certificate.md'
+    },
+    'eu-machinery': {
+      id: 'eu-machinery',
+      name: 'EU Machinery Regulation (EU) 2023/1230 Technical File',
+      target: 'CE-Marked AI Cobots, Mobile Manipulators & Autonomous Workcells',
+      regulator: 'EU Notified Bodies (TÜV, BSI, DEKRA) — Mandatory Jan 2027',
+      timeSaved: '18 Weeks',
+      costSaved: '$240,000',
+      standards: ['EU Reg 2023/1230 Annex III/IV', 'ISO 13849-1 Cat 4 PLe', 'ISO/TS 15066 PFL', 'Cybersecurity §1.1.9'],
+      invariants: [
+        'Self-evolving AI motion policy strictly projected through 1 kHz deterministic Z3 safety shield',
+        'OTA parameter tampering blocked via signed SHA-256 enclave & CI/CD gatekeeper',
+        'Annex IV digital technical documentation & ISO/TS 15066 force caps certified compliant'
+      ],
+      sampleFilename: 'AIGENESIS_EU2023_1230_Technical_File_Dossier.md'
     }
   };
 
@@ -197,10 +212,10 @@ Digital Signature: SHA256-VERIFIED-AIGENESIS-NOTIFIED-BODY-2026
         <div className="flex flex-wrap items-center justify-center gap-4 pt-2">
           <button
             onClick={() => onNavigate('compliance')}
-            className="flex items-center gap-2 px-7 py-4 bg-gradient-to-r from-cyan-500 via-emerald-500 to-indigo-600 hover:from-cyan-400 hover:to-indigo-500 text-slate-950 font-black rounded-2xl text-sm transition-all shadow-xl shadow-cyan-500/25 hover:scale-[1.02] cursor-pointer"
+            className="flex items-center gap-2 px-7 py-4 bg-gradient-to-r from-cyan-500 via-emerald-500 to-indigo-600 hover:from-cyan-400 hover:to-indigo-500 text-slate-950 font-black rounded-2xl text-sm transition-all shadow-xl shadow-cyan-500/25 hover:scale-[1.02] cursor-pointer whitespace-nowrap shrink-0"
           >
             <FileCheck className="w-4 h-4 fill-slate-950" />
-            <span>Generate Sample Safety Audit Pack</span>
+            <span>Launch 5-Minute Dossier Wizard</span>
           </button>
 
           {onOpenProTrialModal ? (
@@ -241,9 +256,10 @@ Digital Signature: SHA256-VERIFIED-AIGENESIS-NOTIFIED-BODY-2026
           </span>
           <div className="flex flex-wrap items-center justify-center gap-2 sm:gap-2.5">
             {[
+              'EU Machinery Reg (EU) 2023/1230',
               'FDA 21 CFR Part 820.30 (DHF)',
               'ISO 13485:2016 (Medical Quality)',
-              'ISO 10218-1/2 (Industrial Cobots)',
+              'ISO 10218-1/2 & TS 15066 (Cobots)',
               'ISO 3691-4:2023 (AGV / AMR Safety)',
               'IEC 62304 Class C (Medical Software)',
               'STANAG 4586 (Defense UAV/UGV)',
@@ -285,13 +301,14 @@ Digital Signature: SHA256-VERIFIED-AIGENESIS-NOTIFIED-BODY-2026
           </div>
         </div>
 
-        {/* 4 Sector Selection Tabs */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+        {/* 5 Sector Selection Tabs */}
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
           {[
             { id: 'fda-surgical', label: '1. Surgical Robotics', sub: 'FDA 21 CFR 820 & ISO 13485', icon: Stethoscope },
-            { id: 'iso-amr', label: '2. Warehouse AMRs', sub: 'ISO 3691-4 & ANSI/RIA R15.08', icon: Radio },
-            { id: 'stanag-defense', label: '3. Defense Autonomy', sub: 'STANAG 4586 & MIL-STD-810H', icon: Shield },
-            { id: 'iso-cobot', label: '4. Industrial Cobots', sub: 'ISO 10218-1/2 & ISO/TS 15066', icon: Box }
+            { id: 'eu-machinery', label: '2. EU Reg 2023/1230', sub: '2027 CE Mandate & AI Guard', icon: Scale },
+            { id: 'iso-amr', label: '3. Warehouse AMRs', sub: 'ISO 3691-4 & ANSI/RIA R15.08', icon: Radio },
+            { id: 'stanag-defense', label: '4. Defense Autonomy', sub: 'STANAG 4586 & MIL-STD-810H', icon: Shield },
+            { id: 'iso-cobot', label: '5. Industrial Cobots', sub: 'ISO 10218-1/2 & ISO/TS 15066', icon: Box }
           ].map(tab => {
             const Icon = tab.icon;
             const active = selectedStandard === tab.id;
@@ -301,7 +318,7 @@ Digital Signature: SHA256-VERIFIED-AIGENESIS-NOTIFIED-BODY-2026
                 onClick={() => setSelectedStandard(tab.id as any)}
                 className={`p-3.5 rounded-2xl border text-left cursor-pointer transition-all flex flex-col justify-between ${
                   active
-                    ? 'bg-cyan-500/20 border-cyan-500 text-white shadow-lg shadow-cyan-500/10 scale-[1.02]'
+                    ? 'bg-cyan-500/20 border-cyan-500 text-white shadow-lg shadow-cyan-500/10'
                     : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white hover:bg-slate-900'
                 }`}
               >

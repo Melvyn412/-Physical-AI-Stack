@@ -3,13 +3,15 @@ import {
   GitBranch, GitPullRequest, ShieldCheck, AlertOctagon, CheckCircle2,
   Copy, Check, Search, Terminal, Play, Link2, Lock
 } from 'lucide-react';
-import { TraceabilityRow, ComplianceStandardId } from '../../data/regulatoryData';
+import { TraceabilityRow, ComplianceStandardId, Iso13849Assessment } from '../../data/regulatoryData';
 
 interface TraceabilityGatekeeperPanelProps {
   standardId: ComplianceStandardId;
   standardShortName: string;
   rtmRows: TraceabilityRow[];
   failingClausesCount: number;
+  iso13849?: Iso13849Assessment | null;
+  telemetryDigest?: string | null;
 }
 
 export const TraceabilityGatekeeperPanel: React.FC<TraceabilityGatekeeperPanelProps> = ({
@@ -17,6 +19,8 @@ export const TraceabilityGatekeeperPanel: React.FC<TraceabilityGatekeeperPanelPr
   standardShortName,
   rtmRows,
   failingClausesCount,
+  iso13849,
+  telemetryDigest,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -40,6 +44,9 @@ export const TraceabilityGatekeeperPanel: React.FC<TraceabilityGatekeeperPanelPr
     setTimeout(() => setCopiedId(null), 2000);
   };
 
+  const targetPlFlag = iso13849 ? `PL${iso13849.requiredPl}` : 'PLd';
+  const evidenceLine = telemetryDigest ? `\n          telemetry-sha256: "${telemetryDigest.slice(0, 16)}..."` : '';
+
   const githubYaml = `# .github/workflows/aigenesis-safety-gate.yml
 name: AIGENESIS Formal Regulatory Safety Gatekeeper
 on:
@@ -54,8 +61,9 @@ jobs:
         uses: aigenesis-safety/gatekeeper-action@v4
         with:
           standard: "${standardId}"
+          require-performance-level: "${targetPlFlag}"
           fail-on-rpn-above: "15"
-          verify-sim2real-max-delta: "3.0"
+          verify-sim2real-max-delta: "3.0"${evidenceLine}
           export-dhf-artifact: "artifacts/safety_dossier_\${{ github.sha }}.md"
       - name: Upload Cryptographic Audit Evidence
         uses: actions/upload-artifact@v4
@@ -71,8 +79,8 @@ aigenesis_dossier_verification:
   stage: formal_safety_gate
   image: registry.internal/aigenesis/z3-safety-verifier:4.8-scif
   script:
-    - aigenesis-cli verify --standard ${standardId} --config ./config/safety.yaml
-    - aigenesis-cli export-dossier --format markdown,json --sign-enclave
+    - aigenesis-cli verify --standard ${standardId} --min-pl ${targetPlFlag} --config ./config/safety.yaml
+    - aigenesis-cli export-dossier --format markdown,json,pdf --sign-enclave
   artifacts:
     when: always
     paths:
