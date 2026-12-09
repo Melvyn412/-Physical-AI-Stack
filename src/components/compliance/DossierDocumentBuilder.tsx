@@ -12,6 +12,9 @@ import {
   computeDeterministicHash
 } from '../../data/regulatoryData';
 import { TelemetryEvidenceSummary } from '../../utils/telemetryLogParser';
+import { GitHubRepoScanSummary } from './GitHubSbomPanel';
+import { GeneratedSbomBundle } from '../../utils/sbomGenerator';
+import { DossierRevisionItem } from './RevisionAuditTrailPanel';
 
 interface ClauseResultItem {
   clauseId: string;
@@ -34,6 +37,9 @@ interface DossierDocumentBuilderProps {
   iso13849?: Iso13849Assessment | null;
   iso15066?: Iso15066Assessment | null;
   telemetryEvidence?: TelemetryEvidenceSummary | null;
+  githubScan?: GitHubRepoScanSummary | null;
+  sbomBundle?: GeneratedSbomBundle | null;
+  latestRevision?: DossierRevisionItem | null;
   onRequestEnterpriseUnlock?: () => void;
 }
 
@@ -57,12 +63,15 @@ export const DossierDocumentBuilder: React.FC<DossierDocumentBuilderProps> = ({
   iso13849,
   iso15066,
   telemetryEvidence,
+  githubScan,
+  sbomBundle,
+  latestRevision,
   onRequestEnterpriseUnlock,
 }) => {
   const [orgName, setOrgName] = useState('Apex Robotics Systems Ltd.');
   const [robotModel, setRobotModel] = useState(detectedRobotName || framework.robotPresetName);
-  const [gitCommitSha, setGitCommitSha] = useState('a84f91c2d07e');
-  const [docRevision, setDocRevision] = useState('Rev 4.2');
+  const [gitCommitSha, setGitCommitSha] = useState(githubScan?.commits?.[0]?.shortSha || 'a84f91c2d07e');
+  const [docRevision, setDocRevision] = useState(latestRevision?.revisionLabel || 'Rev 4.2');
   const [leadOfficer, setLeadOfficer] = useState('Dr. Elena Vance, VP Regulatory & Safety');
   const [viewFormat, setViewFormat] = useState<'markdown' | 'json'>('markdown');
   const [downloadedType, setDownloadedType] = useState<string | null>(null);
@@ -71,6 +80,18 @@ export const DossierDocumentBuilder: React.FC<DossierDocumentBuilderProps> = ({
   useEffect(() => {
     setRobotModel(detectedRobotName || framework.robotPresetName);
   }, [detectedRobotName, framework.robotPresetName]);
+
+  useEffect(() => {
+    if (githubScan?.commits?.[0]?.shortSha) {
+      setGitCommitSha(githubScan.commits[0].shortSha);
+    }
+  }, [githubScan]);
+
+  useEffect(() => {
+    if (latestRevision?.revisionLabel) {
+      setDocRevision(latestRevision.revisionLabel);
+    }
+  }, [latestRevision]);
 
   const failingClauses = clauseResults.filter((c) => c.status === 'FAIL');
   const unmitigatedHazards = hazards.filter((h) => !h.mitigationEnabled);
@@ -92,6 +113,8 @@ export const DossierDocumentBuilder: React.FC<DossierDocumentBuilderProps> = ({
       iso13849 ? `${iso13849.category}:${iso13849.achievedPl}` : 'no-pl',
       iso15066 ? `${iso15066.bodyRegion}:${iso15066.peakForceN}` : 'no-pfl',
       telemetryEvidence?.evidenceSha256 || 'no-telemetry',
+      sbomBundle?.sbomSha256 || 'no-sbom',
+      latestRevision?.revisionHash || 'no-rev',
       readinessScore,
     ].join('|');
     return computeDeterministicHash(payload);
@@ -105,6 +128,8 @@ export const DossierDocumentBuilder: React.FC<DossierDocumentBuilderProps> = ({
     iso13849,
     iso15066,
     telemetryEvidence,
+    sbomBundle,
+    latestRevision,
     readinessScore,
   ]);
 
@@ -146,6 +171,35 @@ export const DossierDocumentBuilder: React.FC<DossierDocumentBuilderProps> = ({
 • Log Evidence SHA-256   : ${telemetryEvidence.evidenceSha256}`
       : '';
 
+    const sbomRepoBlock =
+      githubScan || sbomBundle
+        ? `
+--------------------------------------------------------------------------------
+5B. REPOSITORY TRACEABILITY & CYCLONEDX 1.5 SBOM SUPPLY CHAIN
+--------------------------------------------------------------------------------${
+            githubScan
+              ? `\n• Scanned GitHub Repo    : ${githubScan.repo} (branch: ${githubScan.defaultBranch}, license: ${githubScan.license})
+• Latest Verified Commit : ${githubScan.commits[0]?.shortSha || gitCommitSha} — "${githubScan.commits[0]?.message || 'N/A'}"`
+              : ''
+          }${
+            sbomBundle
+              ? `\n• CycloneDX 1.5 SBOM     : ${sbomBundle.components.length} components | ${sbomBundle.totalVulnerabilities} known OSV CVEs
+• SBOM Manifest SHA-256  : ${sbomBundle.sbomSha256}`
+              : ''
+          }`
+        : '';
+
+    const signOffBlock =
+      latestRevision && latestRevision.signOffs.length > 0
+        ? `
+--------------------------------------------------------------------------------
+5C. CONTROLLED REVISION E-SIGNATURES (${latestRevision.revisionLabel})
+--------------------------------------------------------------------------------
+${latestRevision.signOffs
+  .map((s) => `• [${s.role}] ${s.signerName} (${s.signerEmail}) @ ${s.signedAt} — Sig: ${s.signatureHash.slice(0, 16)}…`)
+  .join('\n')}`
+        : '';
+
     return `# ==============================================================================
 # OFFICIAL REGULATORY SAFETY & COMPLIANCE DOSSIER
 # ENGINE: AIGENESIS.SAFETY AUTOMATED DOSSIER ENGINE
@@ -186,7 +240,7 @@ ${clauseResults
         Threshold : ${c.limitDescription}
         Measured  : ${c.measuredText} (${c.marginText})${c.remediation ? `\n        Remediation: ${c.remediation}` : ''}`
   )
-  .join('\n\n')}${functionalSafetyBlock}${biomechanicsBlock}${telemetryBlock}
+  .join('\n\n')}${functionalSafetyBlock}${biomechanicsBlock}${telemetryBlock}${sbomRepoBlock}${signOffBlock}
 
 --------------------------------------------------------------------------------
 6. ISO 14971 FMEA HAZARD & RESIDUAL RISK MATRIX
@@ -238,6 +292,9 @@ Digital Enclave Digest: SHA256:${cryptographicSeal}
     iso13849,
     iso15066,
     telemetryEvidence,
+    githubScan,
+    sbomBundle,
+    latestRevision,
   ]);
 
   const jsonManifest = useMemo(() => {
@@ -259,6 +316,9 @@ Digital Enclave Digest: SHA256:${cryptographicSeal}
         iso13849FunctionalSafety: iso13849 || null,
         iso15066Biomechanics: iso15066 || null,
         boundTelemetryEvidence: telemetryEvidence || null,
+        githubRepository: githubScan ? { repo: githubScan.repo, branch: githubScan.defaultBranch, headSha: githubScan.commits[0]?.sha } : null,
+        sbomSummary: sbomBundle ? { format: sbomBundle.format, componentCount: sbomBundle.components.length, totalVulnerabilities: sbomBundle.totalVulnerabilities, sha256: sbomBundle.sbomSha256 } : null,
+        controlledRevision: latestRevision || null,
         clauseEvaluations: clauseResults,
         fmeaHazards: hazards.map((h) => ({
           id: h.id,
@@ -289,6 +349,9 @@ Digital Enclave Digest: SHA256:${cryptographicSeal}
     iso13849,
     iso15066,
     telemetryEvidence,
+    githubScan,
+    sbomBundle,
+    latestRevision,
     clauseResults,
     hazards,
   ]);

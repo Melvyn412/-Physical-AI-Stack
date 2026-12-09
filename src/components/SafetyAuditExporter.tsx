@@ -3,7 +3,7 @@ import {
   ShieldCheck, FileText, CheckCircle2, AlertOctagon,
   Sliders, Upload, Scale, Link2, FileCheck,
   Stethoscope, Radio, Shield, Box, Zap, ArrowRight, ArrowLeft, Wrench,
-  Activity, Cpu, FileSpreadsheet, Landmark
+  Activity, Cpu, FileSpreadsheet, Landmark, GitBranch
 } from 'lucide-react';
 import { ObjectiveScenario } from '../types';
 import { getStoredQuota, PLAN_DEFINITIONS } from '../utils/quotaManager';
@@ -14,6 +14,7 @@ import {
   FmeaHazardItem,
   Iso13849Assessment,
   Iso15066Assessment,
+  TraceabilityRow,
 } from '../data/regulatoryData';
 import {
   parseRobotConfigFiles,
@@ -25,11 +26,14 @@ import {
   TelemetryEvidenceSummary,
   SAMPLE_DYNO_CSV,
 } from '../utils/telemetryLogParser';
+import { GeneratedSbomBundle } from '../utils/sbomGenerator';
 import { FmeaRiskMatrixPanel } from './compliance/FmeaRiskMatrixPanel';
 import { TraceabilityGatekeeperPanel } from './compliance/TraceabilityGatekeeperPanel';
 import { DossierDocumentBuilder } from './compliance/DossierDocumentBuilder';
 import { Iso13849CalculatorPanel } from './compliance/Iso13849CalculatorPanel';
 import { Iso15066BiomechanicsPanel } from './compliance/Iso15066BiomechanicsPanel';
+import { GitHubSbomPanel, GitHubRepoScanSummary } from './compliance/GitHubSbomPanel';
+import { RevisionAuditTrailPanel, DossierRevisionItem } from './compliance/RevisionAuditTrailPanel';
 
 interface SafetyAuditExporterProps {
   currentScenario?: ObjectiveScenario;
@@ -38,7 +42,13 @@ interface SafetyAuditExporterProps {
   onQuickUpgrade?: (tier: any) => void;
 }
 
-type StudioSubTab = 'gap-analyzer' | 'functional-safety' | 'fmea' | 'rtm-cicd' | 'dossier-export';
+type StudioSubTab =
+  | 'gap-analyzer'
+  | 'github-sbom'
+  | 'functional-safety'
+  | 'fmea'
+  | 'rtm-cicd'
+  | 'dossier-export';
 
 const WIZARD_STEPS: Array<{
   stepNum: number;
@@ -54,20 +64,20 @@ const WIZARD_STEPS: Array<{
   },
   {
     stepNum: 2,
-    title: 'ISO 13849-1 & Biomechanics',
-    subtitle: 'Compute PLd/PLe & ISO/TS 15066 PFL contact limits',
-    targetTab: 'functional-safety',
+    title: 'GitHub Repo & SBOM Scan',
+    subtitle: 'Link live commits & build CycloneDX 1.5 SBOM',
+    targetTab: 'github-sbom',
   },
   {
     stepNum: 3,
-    title: 'ISO 14971 FMEA Hazard Matrix',
-    subtitle: 'Verify Z3 mitigations & residual RPN scores',
-    targetTab: 'fmea',
+    title: 'Safety Level & FMEA Matrix',
+    subtitle: 'ISO 13849-1 PLd/PLe, Biomechanics & FMEA',
+    targetTab: 'functional-safety',
   },
   {
     stepNum: 4,
-    title: 'CI Gatekeeper & Signed Dossier',
-    subtitle: 'Export Print/PDF, Markdown, JSON & CI YAML',
+    title: 'Sign-Off & Signed PDF Dossier',
+    subtitle: 'Part 11 revisions, RTM CI gate & Print/PDF',
     targetTab: 'dossier-export',
   },
 ];
@@ -91,6 +101,9 @@ export const SafetyAuditExporter: React.FC<SafetyAuditExporterProps> = ({
 
   const [iso13849, setIso13849] = useState<Iso13849Assessment | null>(null);
   const [iso15066, setIso15066] = useState<Iso15066Assessment | null>(null);
+  const [githubScan, setGithubScan] = useState<GitHubRepoScanSummary | null>(null);
+  const [sbomBundle, setSbomBundle] = useState<GeneratedSbomBundle | null>(null);
+  const [latestRevision, setLatestRevision] = useState<DossierRevisionItem | null>(null);
 
   const [hazardsByStd, setHazardsByStd] = useState<Record<ComplianceStandardId, FmeaHazardItem[]>>({
     ISO_10218: REGULATORY_FRAMEWORKS.ISO_10218.defaultHazards,
@@ -156,10 +169,27 @@ export const SafetyAuditExporter: React.FC<SafetyAuditExporterProps> = ({
 
   const activeWizardStep = useMemo(() => {
     if (activeSubTab === 'gap-analyzer') return 1;
-    if (activeSubTab === 'functional-safety') return 2;
-    if (activeSubTab === 'fmea') return 3;
+    if (activeSubTab === 'github-sbom') return 2;
+    if (activeSubTab === 'functional-safety' || activeSubTab === 'fmea') return 3;
     return 4;
   }, [activeSubTab]);
+
+  const effectiveRtmRows = useMemo<TraceabilityRow[]>(() => {
+    if (!githubScan || githubScan.commits.length === 0) {
+      return framework.rtmRows;
+    }
+    const gitRows: TraceabilityRow[] = githubScan.commits.slice(0, 3).map((commit, idx) => ({
+      reqId: `GIT-${commit.shortSha.slice(0, 6).toUpperCase()}`,
+      clauseRef: framework.clauses[idx % framework.clauses.length]?.clauseId || framework.shortName,
+      requirementText: commit.message || 'Verified repository commit',
+      codeSymbol: `${githubScan.repo}@${commit.shortSha}`,
+      z3ProofFormula: 'verified_commit_tree && sbom_integrity_ok',
+      physicsTestId: githubScan.workflowFiles[0] || 'github-ci-workflow',
+      measuredDelta: `Author: ${commit.author}`,
+      sha256: commit.sha,
+    }));
+    return [...gitRows, ...framework.rtmRows];
+  }, [githubScan, framework]);
 
   const handleParseConfigText = (raw: string, filename = 'inline_config.yaml') => {
     setConfigText(raw);
@@ -512,11 +542,12 @@ export const SafetyAuditExporter: React.FC<SafetyAuditExporterProps> = ({
       {/* Workbench Sub-Navigation Tabs */}
       <div className="flex items-center gap-2 border-b border-slate-800 pb-3 overflow-x-auto no-scrollbar no-print">
         {[
-          { id: 'gap-analyzer' as const, label: '1. URDF / Telemetry Ingestion & Clauses', icon: Sliders },
-          { id: 'functional-safety' as const, label: '2. ISO 13849-1 (PLd/PLe) & TS 15066', icon: Cpu },
-          { id: 'fmea' as const, label: '3. ISO 14971 FMEA Matrix', icon: Scale },
-          { id: 'rtm-cicd' as const, label: '4. RTM & CI/CD Git Gatekeeper', icon: Link2 },
-          { id: 'dossier-export' as const, label: '5. Official PDF/MD/JSON Dossier', icon: FileText },
+          { id: 'gap-analyzer' as const, label: '1. URDF / Telemetry & Clauses', icon: Sliders },
+          { id: 'github-sbom' as const, label: '2. GitHub Repo & CycloneDX SBOM', icon: GitBranch },
+          { id: 'functional-safety' as const, label: '3. ISO 13849-1 & TS 15066', icon: Cpu },
+          { id: 'fmea' as const, label: '4. ISO 14971 FMEA Matrix', icon: Scale },
+          { id: 'rtm-cicd' as const, label: '5. RTM & CI/CD Gatekeeper', icon: Link2 },
+          { id: 'dossier-export' as const, label: '6. Revisions, Sign-Off & PDF', icon: FileText },
         ].map((tab) => {
           const Icon = tab.icon;
           const active = activeSubTab === tab.id;
@@ -914,7 +945,43 @@ export const SafetyAuditExporter: React.FC<SafetyAuditExporterProps> = ({
         </div>
       )}
 
-      {/* TAB 2: ISO 13849-1 PERFORMANCE LEVEL & ISO/TS 15066 BIOMECHANICS */}
+      {/* TAB 2: GITHUB REPOSITORY SCANNER & CYCLONEDX 1.5 SBOM */}
+      {activeSubTab === 'github-sbom' && (
+        <div className="space-y-4 no-print">
+          <GitHubSbomPanel
+            onRepoScanned={setGithubScan}
+            onSbomGenerated={setSbomBundle}
+            onImportRobotConfigs={(configs) => {
+              const result = parseRobotConfigFiles(configs, params);
+              setParams(result.parsedParams);
+              if (result.robotName) setDetectedRobotName(result.robotName);
+              setParsedJoints(result.joints);
+              if (configs[0]?.content) setConfigText(configs[0].content.slice(0, 12000));
+              setIngestFeedback(
+                `Imported ${configs.length} robot config file(s) from GitHub repository (${result.matchedKeys.join(', ') || 'parsed structure'}).`
+              );
+            }}
+          />
+          <div className="flex justify-between pt-2">
+            <button
+              onClick={() => setActiveSubTab('gap-analyzer')}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-slate-900 border border-slate-800 text-xs text-slate-300 hover:text-white cursor-pointer"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>Back to URDF & Clauses</span>
+            </button>
+            <button
+              onClick={() => setActiveSubTab('functional-safety')}
+              className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-xl bg-cyan-500 text-slate-950 font-black text-xs hover:bg-cyan-400 cursor-pointer"
+            >
+              <span>Next: ISO 13849-1 & Biomechanics</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 3: ISO 13849-1 PERFORMANCE LEVEL & ISO/TS 15066 BIOMECHANICS */}
       {activeSubTab === 'functional-safety' && (
         <div className="space-y-6 no-print">
           <Iso13849CalculatorPanel onAssessmentChange={setIso13849} />
@@ -936,24 +1003,24 @@ export const SafetyAuditExporter: React.FC<SafetyAuditExporterProps> = ({
 
           <div className="flex justify-between pt-2">
             <button
-              onClick={() => setActiveSubTab('gap-analyzer')}
+              onClick={() => setActiveSubTab('github-sbom')}
               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-slate-900 border border-slate-800 text-xs text-slate-300 hover:text-white cursor-pointer"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
-              <span>Back to Ingestion & Clauses</span>
+              <span>Back to GitHub & SBOM</span>
             </button>
             <button
               onClick={() => setActiveSubTab('fmea')}
               className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-xl bg-cyan-500 text-slate-950 font-black text-xs hover:bg-cyan-400 cursor-pointer"
             >
-              <span>Step 3: Review ISO 14971 FMEA</span>
+              <span>Next: Review ISO 14971 FMEA</span>
               <ArrowRight className="w-3.5 h-3.5" />
             </button>
           </div>
         </div>
       )}
 
-      {/* TAB 3: ISO 14971 FMEA RISK MATRIX */}
+      {/* TAB 4: ISO 14971 FMEA RISK MATRIX */}
       {activeSubTab === 'fmea' && (
         <div className="space-y-4 no-print">
           <FmeaRiskMatrixPanel
@@ -974,20 +1041,20 @@ export const SafetyAuditExporter: React.FC<SafetyAuditExporterProps> = ({
               onClick={() => setActiveSubTab('rtm-cicd')}
               className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-xl bg-cyan-500 text-slate-950 font-black text-xs hover:bg-cyan-400 cursor-pointer"
             >
-              <span>Step 4: CI/CD Gate & Export Dossier</span>
+              <span>Next: RTM & CI/CD Gatekeeper</span>
               <ArrowRight className="w-3.5 h-3.5" />
             </button>
           </div>
         </div>
       )}
 
-      {/* TAB 4: BI-DIRECTIONAL RTM & CI/CD GIT GATEKEEPER */}
+      {/* TAB 5: BI-DIRECTIONAL RTM & CI/CD GIT GATEKEEPER */}
       {activeSubTab === 'rtm-cicd' && (
         <div className="space-y-4 no-print">
           <TraceabilityGatekeeperPanel
             standardId={standardId}
             standardShortName={framework.shortName}
-            rtmRows={framework.rtmRows}
+            rtmRows={effectiveRtmRows}
             failingClausesCount={failingClausesCount}
             iso13849={iso13849}
             telemetryDigest={telemetryEvidence?.evidenceSha256 || null}
@@ -1004,28 +1071,57 @@ export const SafetyAuditExporter: React.FC<SafetyAuditExporterProps> = ({
               onClick={() => setActiveSubTab('dossier-export')}
               className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-xl bg-emerald-500 text-slate-950 font-black text-xs hover:bg-emerald-400 cursor-pointer"
             >
-              <span>Compile & Print Official Dossier</span>
+              <span>Step 4: Revisions, Sign-Off & PDF Dossier</span>
               <ArrowRight className="w-3.5 h-3.5" />
             </button>
           </div>
         </div>
       )}
 
-      {/* TAB 5: OFFICIAL MULTI-FORMAT & PRINT/PDF DOSSIER BUILDER */}
+      {/* TAB 6: REVISIONS, PART 11 SIGN-OFF & OFFICIAL MULTI-FORMAT DOSSIER BUILDER */}
       {activeSubTab === 'dossier-export' && (
-        <DossierDocumentBuilder
-          framework={framework}
-          params={params}
-          clauseResults={clauseResults}
-          hazards={hazards}
-          readinessScore={readinessScore}
-          isEnterpriseUnlocked={isEnterpriseUnlocked}
-          detectedRobotName={detectedRobotName}
-          iso13849={iso13849}
-          iso15066={iso15066}
-          telemetryEvidence={telemetryEvidence}
-          onRequestEnterpriseUnlock={handleRequestUnlock}
-        />
+        <div className="space-y-6">
+          <RevisionAuditTrailPanel
+            standardId={standardId}
+            standardName={framework.shortName}
+            organization="Apex Robotics Systems Ltd."
+            robotModel={detectedRobotName || framework.robotPresetName}
+            gitCommitSha={githubScan?.commits?.[0]?.shortSha || 'a84f91c2d07e'}
+            readinessScore={readinessScore}
+            failingClausesCount={failingClausesCount}
+            unmitigatedHazardsCount={unmitigatedHazardsCount}
+            params={params}
+            achievedPl={iso13849 ? `PL${iso13849.achievedPl}` : null}
+            sbomSummary={
+              sbomBundle
+                ? {
+                    componentCount: sbomBundle.components.length,
+                    vulnerabilityCount: sbomBundle.totalVulnerabilities,
+                    sbomSha256: sbomBundle.sbomSha256,
+                  }
+                : null
+            }
+            githubRepo={githubScan?.repo || null}
+            onLatestRevisionChange={setLatestRevision}
+          />
+
+          <DossierDocumentBuilder
+            framework={framework}
+            params={params}
+            clauseResults={clauseResults}
+            hazards={hazards}
+            readinessScore={readinessScore}
+            isEnterpriseUnlocked={isEnterpriseUnlocked}
+            detectedRobotName={detectedRobotName}
+            iso13849={iso13849}
+            iso15066={iso15066}
+            telemetryEvidence={telemetryEvidence}
+            githubScan={githubScan}
+            sbomBundle={sbomBundle}
+            latestRevision={latestRevision}
+            onRequestEnterpriseUnlock={handleRequestUnlock}
+          />
+        </div>
       )}
     </div>
   );

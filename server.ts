@@ -8,6 +8,7 @@ import nodemailer from "nodemailer";
 import { GoogleGenAI, Type } from "@google/genai";
 import { SubscriptionDatabase, StoredSubscription } from "./src/db/subscriptionStore.js";
 import { AnalyticsDatabase } from "./src/db/analyticsStore.js";
+import { DossierRevisionDatabase, SignOffRole } from "./src/db/dossierStore.js";
 
 dotenv.config();
 
@@ -1909,6 +1910,320 @@ app.get("/api/email/status/:id", requireOutreachAdmin, async (req, res) => {
   }
 });
 
+// ==========================================
+// COMPLIANCE: GITHUB SCANNER, SBOM CVE CHECK & REVISION AUDIT TRAIL
+// ==========================================
+
+function parseGitHubOwnerRepo(rawInput: string): { owner: string; repo: string } | null {
+  const cleaned = String(rawInput || "")
+    .trim()
+    .replace(/\.git$/i, "")
+    .replace(/\/+$/, "");
+  if (!cleaned) return null;
+
+  let pathPart = cleaned;
+  if (/^https?:\/\//i.test(cleaned)) {
+    try {
+      const parsed = new URL(cleaned);
+      if (parsed.hostname.toLowerCase() !== "github.com") return null;
+      pathPart = parsed.pathname.replace(/^\/+/, "");
+    } catch {
+      return null;
+    }
+  }
+
+  const parts = pathPart.split("/").filter(Boolean);
+  if (parts.length < 2) return null;
+  const [owner, repo] = parts;
+  const validSlug = /^[a-zA-Z0-9._-]{1,100}$/;
+  if (!validSlug.test(owner) || !validSlug.test(repo) || owner === "." || owner === ".." || repo === "." || repo === "..") {
+    return null;
+  }
+  return { owner, repo };
+}
+
+app.post("/api/compliance/scan-github", async (req, res) => {
+  try {
+    const parsedRepo = parseGitHubOwnerRepo(req.body?.repoUrl);
+    if (!parsedRepo) {
+      return res.status(400).json({
+        error: "Enter a valid GitHub repository as owner/repo or https://github.com/owner/repo.",
+      });
+    }
+
+    const { owner, repo } = parsedRepo;
+    const token = typeof req.body?.githubToken === "string" ? req.body.githubToken.trim() : "";
+
+    const ghHeaders: Record<string, string> = {
+      Accept: "application/vnd.github+json",
+      "User-Agent": "AIGENESIS-Safety-Engine",
+      "X-GitHub-Api-Version": "2022-11-28",
+    };
+    if (token) {
+      ghHeaders.Authorization = `Bearer ${token}`;
+    }
+
+    const repoResp = await fetch(`https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`, {
+      headers: ghHeaders,
+      signal: AbortSignal.timeout(8000),
+    });
+
+    if (!repoResp.ok) {
+      const errData: any = await repoResp.json().catch(() => ({}));
+      return res.status(repoResp.status === 404 ? 404 : 502).json({
+        error:
+          repoResp.status === 404
+            ? `Repository ${owner}/${repo} not found (for private repos, supply a read-only GitHub token).`
+            : errData?.message || `GitHub API returned HTTP ${repoResp.status}.`,
+      });
+    }
+
+    const repoData: any = await repoResp.json();
+    const defaultBranch = String(repoData.default_branch || "main");
+
+    // Fetch latest commits & repository tree in parallel
+    const [commitsResp, treeResp] = await Promise.all([
+      fetch(
+        `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commits?sha=${encodeURIComponent(defaultBranch)}&per_page=8`,
+        { headers: ghHeaders, signal: AbortSignal.timeout(8000) }
+      ),
+      fetch(
+        `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/trees/${encodeURIComponent(defaultBranch)}?recursive=1`,
+        { headers: ghHeaders, signal: AbortSignal.timeout(8000) }
+      ),
+    ]);
+
+    const rawCommits: any[] = commitsResp.ok ? await commitsResp.json() : [];
+    const treeData: any = treeResp.ok ? await treeResp.json() : { tree: [] };
+    const treeEntries: Array<{ path: string; type: string; size?: number }> = Array.isArray(treeData.tree)
+      ? treeData.tree.filter((e: any) => e && e.type === "blob" && typeof e.path === "string")
+      : [];
+
+    const commits = Array.isArray(rawCommits)
+      ? rawCommits.slice(0, 8).map((c: any) => ({
+          sha: String(c.sha || ""),
+          shortSha: String(c.sha || "").slice(0, 10),
+          message: String(c.commit?.message || "").split("\n")[0].slice(0, 140),
+          author: String(c.commit?.author?.name || c.author?.login || "unknown"),
+          date: String(c.commit?.author?.date || ""),
+          url: String(c.html_url || ""),
+        }))
+      : [];
+
+    const workflowFiles = treeEntries
+      .map((e) => e.path)
+      .filter((p) => /^\.github\/workflows\/.+\.(yml|yaml)$/i.test(p))
+      .slice(0, 10);
+
+    const manifestPaths = treeEntries
+      .filter((e) => (e.size ?? 0) < 250_000)
+      .map((e) => e.path)
+      .filter((p) => /(^|\/)(package\.xml|package\.json|requirements\.txt|Cargo\.toml)$/i.test(p))
+      .sort((a, b) => a.split("/").length - b.split("/").length)
+      .slice(0, 4);
+
+    const robotConfigPaths = treeEntries
+      .filter((e) => (e.size ?? 0) < 250_000)
+      .map((e) => e.path)
+      .filter((p) => /\.(urdf|xacro)$/i.test(p) || /(safety|control|nav2|limits).*\.(ya?ml)$/i.test(p))
+      .sort((a, b) => a.split("/").length - b.split("/").length)
+      .slice(0, 3);
+
+    const fetchGitHubFileContent = async (filePath: string): Promise<{ fileName: string; content: string } | null> => {
+      try {
+        const encodedSegments = filePath.split("/").map((s) => encodeURIComponent(s)).join("/");
+        const r = await fetch(
+          `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${encodedSegments}?ref=${encodeURIComponent(defaultBranch)}`,
+          { headers: ghHeaders, signal: AbortSignal.timeout(6000) }
+        );
+        if (!r.ok) return null;
+        const json: any = await r.json();
+        if (json?.encoding === "base64" && typeof json?.content === "string") {
+          const decoded = Buffer.from(json.content.replace(/\n/g, ""), "base64").toString("utf-8");
+          return { fileName: filePath, content: decoded.slice(0, 250_000) };
+        }
+        return null;
+      } catch {
+        return null;
+      }
+    };
+
+    const [manifestsRaw, configsRaw] = await Promise.all([
+      Promise.all(manifestPaths.map(fetchGitHubFileContent)),
+      Promise.all(robotConfigPaths.map(fetchGitHubFileContent)),
+    ]);
+
+    res.json({
+      repo: `${owner}/${repo}`,
+      htmlUrl: String(repoData.html_url || `https://github.com/${owner}/${repo}`),
+      defaultBranch,
+      visibility: repoData.private ? "private" : "public",
+      primaryLanguage: repoData.language || "Mixed",
+      license: repoData.license?.spdx_id || "Unspecified",
+      totalFilesIndexed: treeEntries.length,
+      commits,
+      workflowFiles,
+      manifests: manifestsRaw.filter(Boolean),
+      configFiles: configsRaw.filter(Boolean),
+    });
+  } catch (error: any) {
+    res.status(500).json({ error: error?.message || "Failed to scan GitHub repository." });
+  }
+});
+
+app.post("/api/compliance/check-sbom", async (req, res) => {
+  try {
+    const rawList = Array.isArray(req.body?.components) ? req.body.components : [];
+    if (rawList.length === 0) {
+      return res.status(400).json({ error: "No SBOM components supplied for vulnerability check." });
+    }
+
+    const capped = rawList.slice(0, 100);
+    const ecosystemMap: Record<string, string> = {
+      npm: "npm",
+      pypi: "PyPI",
+      cargo: "crates.io",
+    };
+
+    const queries: Array<{ idx: number; key: string; payload: any }> = [];
+    capped.forEach((c: any, idx: number) => {
+      const name = String(c?.name || "").trim();
+      const version = String(c?.version || "").trim();
+      const eco = ecosystemMap[String(c?.ecosystem || "").toLowerCase()];
+      if (!name || !eco || !version || version === "unspecified" || /ros2/i.test(version) || /[*x]/i.test(version)) {
+        return;
+      }
+      queries.push({
+        idx,
+        key: `${c.ecosystem}:${name.toLowerCase()}`,
+        payload: {
+          version,
+          package: { name, ecosystem: eco },
+        },
+      });
+    });
+
+    const vulnerabilitiesByKey: Record<string, string[]> = {};
+    if (queries.length > 0) {
+      const osvResp = await fetch("https://api.osv.dev/v1/querybatch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ queries: queries.map((q) => q.payload) }),
+        signal: AbortSignal.timeout(8000),
+      });
+
+      if (osvResp.ok) {
+        const osvData: any = await osvResp.json();
+        const results: any[] = Array.isArray(osvData?.results) ? osvData.results : [];
+        results.forEach((r, i) => {
+          const vulns = Array.isArray(r?.vulns) ? r.vulns : [];
+          if (vulns.length > 0 && queries[i]) {
+            vulnerabilitiesByKey[queries[i].key] = vulns
+              .map((v: any) => String(v.id || ""))
+              .filter(Boolean)
+              .slice(0, 10);
+          }
+        });
+      }
+    }
+
+    const totalVulnerabilities = Object.values(vulnerabilitiesByKey).reduce((s, arr) => s + arr.length, 0);
+    res.json({
+      queriedCount: queries.length,
+      totalVulnerabilities,
+      vulnerabilitiesByKey,
+    });
+  } catch (error: any) {
+    res.status(500).json({ error: error?.message || "Failed to query OSV vulnerability feed." });
+  }
+});
+
+app.get("/api/dossier/revisions", (_req, res) => {
+  res.json({
+    revisions: DossierRevisionDatabase.list(30),
+  });
+});
+
+app.post("/api/dossier/revisions", (req, res) => {
+  try {
+    const allowedStandards = new Set(["ISO_10218", "ISO_3691_4", "FDA_21CFR820", "STANAG_4586", "EU_2023_1230"]);
+    const standardId = String(req.body?.standardId || "");
+    if (!allowedStandards.has(standardId)) {
+      return res.status(400).json({ error: "Invalid regulatory standardId." });
+    }
+
+    const revisionLabel = String(req.body?.revisionLabel || "").trim().slice(0, 40);
+    const organization = String(req.body?.organization || "").trim().slice(0, 140);
+    const robotModel = String(req.body?.robotModel || "").trim().slice(0, 140);
+    const gitCommitSha = String(req.body?.gitCommitSha || "manual").trim().slice(0, 64);
+
+    if (!revisionLabel || !organization || !robotModel) {
+      return res.status(400).json({ error: "revisionLabel, organization, and robotModel are required." });
+    }
+
+    const rawParams = req.body?.params || {};
+    const record = DossierRevisionDatabase.create({
+      revisionLabel,
+      standardId,
+      standardName: String(req.body?.standardName || standardId).slice(0, 140),
+      organization,
+      robotModel,
+      gitCommitSha,
+      changeSummary: String(req.body?.changeSummary || "Automated safety baseline snapshot").trim().slice(0, 300),
+      readinessScore: Math.min(100, Math.max(0, Number(req.body?.readinessScore || 0))),
+      failingClausesCount: Math.max(0, Number(req.body?.failingClausesCount || 0)),
+      unmitigatedHazardsCount: Math.max(0, Number(req.body?.unmitigatedHazardsCount || 0)),
+      params: {
+        maxForceN: Number(rawParams.maxForceN || 0),
+        maxVelocityMs: Number(rawParams.maxVelocityMs || 0),
+        stoppingDistanceMm: Number(rawParams.stoppingDistanceMm || 0),
+        controlFreqHz: Number(rawParams.controlFreqHz || 0),
+        jitterMs: Number(rawParams.jitterMs || 0),
+        simToRealDeltaPct: Number(rawParams.simToRealDeltaPct || 0),
+      },
+      achievedPl: req.body?.achievedPl ? String(req.body.achievedPl).slice(0, 16) : null,
+      sbomSummary: req.body?.sbomSummary
+        ? {
+            componentCount: Number(req.body.sbomSummary.componentCount || 0),
+            vulnerabilityCount: Number(req.body.sbomSummary.vulnerabilityCount || 0),
+            sbomSha256: String(req.body.sbomSummary.sbomSha256 || "").slice(0, 80),
+          }
+        : null,
+      githubRepo: req.body?.githubRepo ? String(req.body.githubRepo).slice(0, 140) : null,
+    });
+
+    res.status(201).json({ revision: record });
+  } catch (error: any) {
+    res.status(500).json({ error: error?.message || "Failed to save dossier revision." });
+  }
+});
+
+app.post("/api/dossier/revisions/:id/sign", (req, res) => {
+  try {
+    const id = String(req.params.id || "").trim();
+    const role = String(req.body?.role || "") as SignOffRole;
+    if (!["Author", "QA Reviewer", "Safety Approver"].includes(role)) {
+      return res.status(400).json({ error: "Role must be Author, QA Reviewer, or Safety Approver." });
+    }
+
+    const signerName = String(req.body?.signerName || "").trim().slice(0, 120);
+    const signerEmail = String(req.body?.signerEmail || "").trim().slice(0, 140);
+    const meaning = String(req.body?.meaning || "I verify this regulatory snapshot is accurate.").trim().slice(0, 200);
+
+    if (!signerName || !signerEmail || !signerEmail.includes("@")) {
+      return res.status(400).json({ error: "Valid signerName and signerEmail are required for electronic sign-off." });
+    }
+
+    const result = DossierRevisionDatabase.addSignOff(id, role, signerName, signerEmail, meaning);
+    if (result.error) {
+      return res.status(result.statusCode || 400).json({ error: result.error });
+    }
+
+    res.json({ revision: result.record });
+  } catch (error: any) {
+    res.status(500).json({ error: error?.message || "Failed to record electronic sign-off." });
+  }
+});
 
 async function startServer() {
   if (process.env.NODE_ENV !== "production" && !process.env.VERCEL) {
